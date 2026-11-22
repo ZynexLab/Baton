@@ -1,0 +1,12 @@
+id: image-gen
+name: 绘图助手
+description: 自定义 Python 生图机器人模板：接收文字提示词，返回图片附件到群聊
+triggers:
+  - /画
+command:
+  - python
+  - bot.py
+input_mode: json-stdin
+output_mode: json
+timeout_seconds: 180
+requires_workspace: false

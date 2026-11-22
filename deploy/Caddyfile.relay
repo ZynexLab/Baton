@@ -1,0 +1,5 @@
+{$BATON_DOMAIN} {
+    reverse_proxy baton-relay:8880 {
+        flush_interval -1
+    }
+}

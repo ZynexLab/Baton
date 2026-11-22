@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ZynexLab/Baton/blob/main/protocol/v1/schema.json",
+  "title": "Baton Protocol v1 Types",
+  "type": "object",
+  "definitions": {
+    "CreateTaskRequest": {
+      "type": "object",
+      "required": ["request_id", "binding_id"],
+      "properties": {
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "binding_id": { "type": "string", "minLength": 1 },
+        "source_message_id": { "type": "string" },
+        "continue_task_id": { "type": "string" },
+        "instruction": { "type": "string", "maxLength": 16000 },
+        "workflow_id": { "type": "string", "enum": ["single", "implement-and-review"] },
+        "attachment_ids": {
+          "type": "array",
+          "items": { "type": "string" },
+          "maxItems": 4
+        }
+      }
+    },
+    "BotPluginManifest": {
+      "type": "object",
+      "required": ["id", "name", "command"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-_]{1,48}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "description": { "type": "string" },
+        "triggers": { "type": "array", "items": { "type": "string" } },
+        "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "input_mode": { "type": "string", "enum": ["json-stdin", "args"], "default": "json-stdin" },
+        "output_mode": { "type": "string", "enum": ["json", "text"], "default": "json" },
+        "timeout_seconds": { "type": "integer", "minimum": 5, "maximum": 3600, "default": 120 },
+        "requires_workspace": { "type": "boolean", "default": false }
+      }
+    }
+  }
+}

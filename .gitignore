@@ -1,0 +1,43 @@
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Go
+backend/bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Node / Web
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# Rust / Tauri
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
+# Runtime & Local Data
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+.env
+.env.*
+!.env.example
+runner.yaml
+hub.yaml
+relay.yaml
+
+# Generated embedded frontend assets (rebuilt via `npm --prefix web run build:embed`)
+backend/internal/webui/dist/*
+!backend/internal/webui/dist/.gitkeep
+
+# Local legacy prototype archive (kept locally for reference & data migration)
+legacy/

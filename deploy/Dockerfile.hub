@@ -1,0 +1,27 @@
+# Stage 1: Build unified Apple-style Web UI
+FROM node:22-alpine AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci || npm install
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build Go baton-hub binary with embedded Web UI
+FROM golang:1.24-alpine AS go-builder
+WORKDIR /src/backend
+COPY backend/go.mod backend/go.sum* ./
+RUN go mod download
+COPY backend/ ./
+COPY --from=web-builder /src/web/dist ./internal/webui/dist
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/baton-hub ./cmd/baton-hub
+
+# Stage 3: Minimal runtime image
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=go-builder /out/baton-hub /usr/local/bin/baton-hub
+VOLUME ["/data"]
+ENV BATON_LISTEN=0.0.0.0:8870
+ENV BATON_DATA_DIR=/data
+EXPOSE 8870
+ENTRYPOINT ["baton-hub"]

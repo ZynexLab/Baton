@@ -1,0 +1,22 @@
+# Run Baton Hub on Mac Docker / NAS / Linux home server
+# Usage: docker compose -f deploy/docker-compose.yml up -d --build
+services:
+  baton-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.hub
+    container_name: baton-hub
+    restart: unless-stopped
+    ports:
+      - "${BATON_PORT:-8870}:8870"
+    volumes:
+      - baton_data:/data
+    environment:
+      - BATON_INSTANCE_NAME=${BATON_INSTANCE_NAME:-Baton}
+      - BATON_DATA_DIR=/data
+      # Optional: connect outbound to your cloud VPS baton-relay for external HTTPS access
+      - BATON_RELAY_URL=${BATON_RELAY_URL:-}
+      - BATON_RELAY_TOKEN=${BATON_RELAY_TOKEN:-}
+
+volumes:
+  baton_data:

@@ -1,0 +1,34 @@
+# Run Baton Relay + Caddy (automatic HTTPS) on your Cloud VPS
+# Usage:
+#   1. Copy deploy/.env.example to deploy/.env and set BATON_DOMAIN + BATON_RELAY_TOKEN
+#   2. docker compose -f deploy/docker-compose.relay.yml --env-file deploy/.env up -d --build
+services:
+  baton-relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.relay
+    container_name: baton-relay
+    restart: unless-stopped
+    environment:
+      - BATON_RELAY_LISTEN=0.0.0.0:8880
+      - BATON_RELAY_TOKEN=${BATON_RELAY_TOKEN:?Set BATON_RELAY_TOKEN in .env}
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: baton-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - BATON_DOMAIN=${BATON_DOMAIN:?Set BATON_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile.relay:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - baton-relay
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,26 @@
+{
+  "name": "baton-web",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "repository": "https://github.com/ZynexLab/Baton",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "build:embed": "tsc -b && vite build --outDir ../backend/internal/webui/dist --emptyOutDir",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "lucide-react": "^0.483.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.2"
+  }
+}

@@ -1,0 +1,13 @@
+FROM golang:1.24-alpine AS go-builder
+WORKDIR /src/backend
+COPY backend/go.mod backend/go.sum* ./
+RUN go mod download
+COPY backend/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/baton-relay ./cmd/baton-relay
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=go-builder /out/baton-relay /usr/local/bin/baton-relay
+ENV BATON_RELAY_LISTEN=0.0.0.0:8880
+EXPOSE 8880
+ENTRYPOINT ["baton-relay"]

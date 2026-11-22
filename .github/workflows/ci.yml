@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  web-and-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install & Build Web UI
+        working-directory: web
+        run: |
+          npm ci || npm install
+          npm run build:embed
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: backend/go.sum
+
+      - name: Run Go Tests
+        working-directory: backend
+        run: go test -v ./...
+
+      - name: Verify Cross-Platform Builds
+        working-directory: backend
+        run: |
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -o /tmp/baton-hub-linux ./cmd/baton-hub
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -o /tmp/baton-relay-linux ./cmd/baton-relay
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -o /tmp/baton-runner-darwin ./cmd/baton-runner
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /tmp/baton-runner.exe ./cmd/baton-runner
