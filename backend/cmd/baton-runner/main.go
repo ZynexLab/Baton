@@ -46,6 +46,8 @@ func main() {
 		cmdSetHubs(args)
 	case "add-workspace":
 		cmdAddWorkspace(args)
+	case "add-root":
+		cmdAddRoot(args)
 	case "notify", "send":
 		cmdNotify(args)
 	case "doctor":
@@ -187,6 +189,40 @@ func cmdAddWorkspace(args []string) {
 		log.Fatalf("save config: %v", err)
 	}
 	fmt.Printf("Saved workspace %s (%s) -> %s\n", wsID, wsLabel, abs)
+}
+
+func cmdAddRoot(args []string) {
+	fs := flag.NewFlagSet("add-root", flag.ExitOnError)
+	cfgPath := fs.String("config", runner.DefaultConfigPath(), "Path to runner.yaml")
+	dir := fs.String("path", "", "Parent code directory to auto-scan (e.g. E:\\Coding)")
+	_ = fs.Parse(args)
+
+	if *dir == "" {
+		log.Fatal("--path is required")
+	}
+	abs, err := filepath.Abs(*dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		log.Fatalf("directory does not exist: %s", abs)
+	}
+	cfg, err := runner.LoadConfig(*cfgPath)
+	if err != nil {
+		log.Fatalf("load config %s: %v", *cfgPath, err)
+	}
+	for _, r := range cfg.WorkspaceRoots {
+		if strings.EqualFold(r, abs) {
+			fmt.Printf("Root already configured: %s\n", abs)
+			return
+		}
+	}
+	cfg.WorkspaceRoots = append(cfg.WorkspaceRoots, abs)
+	if err := runner.SaveConfig(*cfgPath, cfg); err != nil {
+		log.Fatalf("save config: %v", err)
+	}
+	fmt.Printf("Added auto-scan root: %s (%d effective workspaces)\n", abs, len(cfg.EffectiveWorkspaces()))
 }
 
 func pickReachableHub(cfg *runner.Config) string {
@@ -402,6 +438,7 @@ func cmdRun(args []string) {
 	if err != nil {
 		log.Fatalf("[baton-runner] init failed: %v", err)
 	}
+	r.SetConfigPath(*cfgPath)
 	defer r.Close()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -2,12 +2,14 @@ import React, { useState } from 'react';
 import {
   CheckCircle2,
   Download,
+  ExternalLink,
   FileDiff,
   FileText,
   GitBranch,
   MessageSquareReply,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Sparkles,
@@ -15,7 +17,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { api } from '../api';
-import type { BotBinding, EmojiEntry, Message } from '../types';
+import type { BotBinding, EmojiEntry, Message, NodeDevice } from '../types';
 import { Markdown } from './Markdown';
 
 interface MessageCardProps {
@@ -23,6 +25,7 @@ interface MessageCardProps {
   isMine: boolean;
   emojis: EmojiEntry[];
   bindings: BotBinding[];
+  nodes?: NodeDevice[];
   onReact: (msgId: string, emoji: string, present: boolean) => void;
   onOpenImage: (url: string, name: string) => void;
   onOpenDiff: (artifactId: string, title: string) => void;
@@ -31,6 +34,7 @@ interface MessageCardProps {
   onOpenThread?: (taskId: string) => void;
   onRetryAttempt: (attemptId: string) => void;
   onDecidePermission: (permId: string, optionId: string) => Promise<void>;
+  onSyncToNode?: (nodeId: string, repoName: string, branch: string) => Promise<void>;
 }
 
 function formatFileSize(bytes: number): string {
@@ -53,6 +57,7 @@ export const MessageCard: React.FC<MessageCardProps> = ({
   isMine,
   emojis,
   bindings,
+  nodes = [],
   onReact,
   onOpenImage,
   onOpenDiff,
@@ -61,9 +66,11 @@ export const MessageCard: React.FC<MessageCardProps> = ({
   onOpenThread,
   onRetryAttempt,
   onDecidePermission,
+  onSyncToNode,
 }) => {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [deciding, setDeciding] = useState(false);
+  const [syncingNodeId, setSyncingNodeId] = useState('');
 
   const meta = msg.metadata || {};
   const imageAttachments = msg.attachments.filter((a) => a.kind === 'image');
@@ -228,6 +235,15 @@ export const MessageCard: React.FC<MessageCardProps> = ({
             {meta.diff_summary && (
               <div style={{ marginTop: 8, fontSize: 12, color: 'var(--text-secondary)' }}>改动概览：{meta.diff_summary}</div>
             )}
+            {meta.gitea_branch && (
+              <div className="gitea-sync-pill">
+                <GitBranch size={12} />
+                <span>
+                  私有 Gitea：<code>{meta.gitea_repo ? `${meta.gitea_repo}@` : ''}{meta.gitea_branch}</code>
+                  {meta.gitea_commit ? ` (${meta.gitea_commit})` : ''}
+                </span>
+              </div>
+            )}
             {imageAttachments.length > 0 && (
               <div className="img-grid">
                 {imageAttachments.map((att) => (
@@ -258,6 +274,39 @@ export const MessageCard: React.FC<MessageCardProps> = ({
                 <FileDiff size={13} /> 查看改动 Diff
               </button>
             )}
+            {meta.gitea_url && (
+              <a
+                className="btn btn-secondary btn-sm"
+                href={meta.gitea_url}
+                target="_blank"
+                rel="noreferrer"
+                style={{ textDecoration: 'none' }}
+              >
+                <ExternalLink size={12} /> 在 Gitea 查看
+              </a>
+            )}
+            {meta.gitea_branch &&
+              meta.gitea_repo &&
+              onSyncToNode &&
+              nodes
+                .filter((n) => n.online && n.name !== meta.node_name)
+                .map((targetNode) => (
+                  <button
+                    key={targetNode.id}
+                    className="btn btn-primary btn-sm"
+                    disabled={syncingNodeId === targetNode.id}
+                    onClick={async () => {
+                      setSyncingNodeId(targetNode.id);
+                      try {
+                        await onSyncToNode(targetNode.id, meta.gitea_repo, meta.gitea_branch);
+                      } finally {
+                        setSyncingNodeId('');
+                      }
+                    }}
+                  >
+                    <RefreshCw size={12} /> {syncingNodeId === targetNode.id ? '同步中…' : `同步到 ${targetNode.name}`}
+                  </button>
+                ))}
             {msg.task_id && onOpenThread && (
               <button className="btn btn-secondary btn-sm" onClick={() => onOpenThread(msg.task_id!)}>
                 <GitBranch size={13} /> 任务线程

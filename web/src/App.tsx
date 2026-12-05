@@ -105,6 +105,7 @@ export const App: React.FC = () => {
 
   // Modals & Drawers
   const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [newRoomNodeId, setNewRoomNodeId] = useState<string | undefined>(undefined);
   const [bindBotOpen, setBindBotOpen] = useState(false);
   const [codexOpen, setCodexOpen] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(false);
@@ -682,7 +683,14 @@ export const App: React.FC = () => {
             <div className="brand-icon">B</div>
             <span>{serverInfo?.instance_name || 'Baton'}</span>
           </div>
-          <button className="icon-btn" title="新建会话" onClick={() => setNewRoomOpen(true)}>
+          <button
+            className="icon-btn"
+            title="新建会话"
+            onClick={() => {
+              setNewRoomNodeId(undefined);
+              setNewRoomOpen(true);
+            }}
+          >
             <Plus size={18} />
           </button>
         </div>
@@ -703,6 +711,47 @@ export const App: React.FC = () => {
           <Search size={14} />
           <input placeholder="搜索会话…" value={search} onChange={(e) => setSearch(e.target.value)} />
         </div>
+
+        {/* Peer Devices Quick-Access Strip (Windows ⇄ Mac via NAS Hub) */}
+        {nodes.length > 0 && (
+          <div className="sidebar-devices">
+            <div className="sidebar-devices-header">
+              <span>对等终端 ({nodes.filter((n) => n.online).length}/{nodes.length})</span>
+              <button className="sidebar-devices-link" onClick={() => setTab('devices')}>
+                管理
+              </button>
+            </div>
+            <div className="sidebar-devices-row">
+              {nodes.map((node) => (
+                <button
+                  key={node.id}
+                  className={`device-pill ${node.online ? 'online' : ''}`}
+                  title={
+                    node.online
+                      ? `点击直接与「${node.name}」对话或派发任务`
+                      : `「${node.name}」当前离线（消息可排队等待上线）`
+                  }
+                  onClick={() => {
+                    const existing = rooms.find(
+                      (r) => r.kind === 'agent' && r.bindings.some((b) => b.node_id === node.id),
+                    );
+                    if (existing) {
+                      setActiveRoomId(existing.id);
+                      setTab('chats');
+                      setSidebarOpen(false);
+                    } else {
+                      setNewRoomNodeId(node.id);
+                      setNewRoomOpen(true);
+                    }
+                  }}
+                >
+                  <span className={`dot ${node.online ? 'green' : 'amber'}`} />
+                  <span className="device-pill-name">{node.name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="room-list">
           {filteredRooms.map((r) => (
@@ -876,6 +925,7 @@ export const App: React.FC = () => {
                   isMine={msg.sender_type === 'user' && msg.sender_id === user.id}
                   emojis={emojis}
                   bindings={activeRoom.bindings}
+                  nodes={nodes}
                   onReact={(id, emoji, present) => api.toggleReaction(id, emoji, present)}
                   onOpenImage={(url, name) => setLightbox({ url, name })}
                   onOpenDiff={(id, title) => setDiffViewer({ id, title })}
@@ -899,6 +949,18 @@ export const App: React.FC = () => {
                   onRetryAttempt={(attemptId) => api.retryAttempt(attemptId)}
                   onDecidePermission={async (permId, optionId) => {
                     await api.decidePermission(permId, optionId);
+                  }}
+                  onSyncToNode={async (targetNodeId, repoName, branch) => {
+                    try {
+                      await api.syncGiteaToNode({
+                        room_id: activeRoom.id,
+                        node_id: targetNodeId,
+                        repo_name: repoName,
+                        branch,
+                      });
+                    } catch (err: any) {
+                      alert(err.message || '同步到目标设备失败');
+                    }
                   }}
                 />
               ))}
@@ -1175,7 +1237,11 @@ export const App: React.FC = () => {
         users={users}
         nodes={nodes}
         me={user}
-        onClose={() => setNewRoomOpen(false)}
+        initialNodeId={newRoomNodeId}
+        onClose={() => {
+          setNewRoomOpen(false);
+          setNewRoomNodeId(undefined);
+        }}
         onCreated={(room) => {
           setRooms((prev) => [room, ...prev.filter((r) => r.id !== room.id)]);
           setActiveRoomId(room.id);

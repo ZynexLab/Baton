@@ -8,9 +8,10 @@ export const NewRoomModal: React.FC<{
   users: User[];
   nodes: NodeDevice[];
   me: User;
+  initialNodeId?: string;
   onClose: () => void;
   onCreated: (room: Room) => void;
-}> = ({ open, users, nodes, me, onClose, onCreated }) => {
+}> = ({ open, users, nodes, me, initialNodeId, onClose, onCreated }) => {
   const [kind, setKind] = useState<'agent' | 'group' | 'dm'>('agent');
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
@@ -22,12 +23,18 @@ export const NewRoomModal: React.FC<{
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (open && nodes.length > 0 && !nodeId) {
-      setNodeId(nodes[0].id);
-      if (nodes[0].bots.length > 0) setBotId(nodes[0].bots[0].id);
-      if (nodes[0].workspaces.length > 0) setWorkspaceId(nodes[0].workspaces[0].id);
+    if (!open || nodes.length === 0) return;
+    const preferred = (initialNodeId && nodes.find((n) => n.id === initialNodeId)) || nodes.find((n) => n.id === nodeId) || nodes[0];
+    if (initialNodeId) {
+      setKind('agent');
     }
-  }, [open, nodes]);
+    if (preferred && (initialNodeId || !nodeId)) {
+      setNodeId(preferred.id);
+      const firstReadyBot = preferred.bots.find((b) => b.available) || preferred.bots[0];
+      setBotId(firstReadyBot?.id || '');
+      setWorkspaceId('');
+    }
+  }, [open, nodes, initialNodeId]);
 
   if (!open) return null;
 
@@ -128,12 +135,12 @@ export const NewRoomModal: React.FC<{
                   </div>
                   {(currentNode?.workspaces?.length || 0) > 0 && (
                     <div className="field">
-                      <label>默认工作区（可选）</label>
+                      <label>默认工作区（可选 · 留空即可自由直聊）</label>
                       <select className="select" value={workspaceId} onChange={(e) => setWorkspaceId(e.target.value)}>
-                        <option value="">不绑定工作区</option>
+                        <option value="">不绑定工作区（纯聊天 / 临时目录）</option>
                         {currentNode!.workspaces.map((w) => (
                           <option key={w.id} value={w.id}>
-                            {w.label} ({w.id})
+                            {w.label} ({w.id}){w.auto_discovered ? ' · 自动扫描' : ''}
                           </option>
                         ))}
                       </select>
@@ -364,12 +371,12 @@ export const BindBotModal: React.FC<{
             </div>
 
             <div className="field">
-              <label>绑定工作区（代码/文件操作目录）</label>
+              <label>绑定工作区（可选 · 留空支持自由直聊）</label>
               <select className="select" value={workspaceId} onChange={(e) => setWorkspaceId(e.target.value)}>
-                <option value="">不绑定目录（仅纯聊天/查行情）</option>
+                <option value="">不绑定目录（自由对话 / 临时工作区）</option>
                 {(currentNode?.workspaces || []).map((w) => (
                   <option key={w.id} value={w.id}>
-                    {w.label} ({w.id})
+                    {w.label} ({w.id}){w.auto_discovered ? ' · 自动扫描' : ''}
                   </option>
                 ))}
               </select>

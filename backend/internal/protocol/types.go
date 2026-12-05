@@ -84,9 +84,10 @@ type Invite struct {
 }
 
 type WorkspaceSpec struct {
-	ID       string `json:"id"`
-	Label    string `json:"label"`
-	ReadOnly bool   `json:"read_only,omitempty"`
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	ReadOnly       bool   `json:"read_only,omitempty"`
+	AutoDiscovered bool   `json:"auto_discovered,omitempty"`
 }
 
 type BotSpec struct {
@@ -103,17 +104,18 @@ type BotSpec struct {
 }
 
 type Node struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	OS          string          `json:"os"`
-	Arch        string          `json:"arch"`
-	OwnerUserID string          `json:"owner_user_id"`
-	Online      bool            `json:"online"`
-	LastSeenAt  *time.Time      `json:"last_seen_at,omitempty"`
-	Workspaces  []WorkspaceSpec `json:"workspaces"`
-	Bots        []BotSpec       `json:"bots"`
-	CreatedAt   time.Time       `json:"created_at"`
-	RevokedAt   *time.Time      `json:"revoked_at,omitempty"`
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	OS             string          `json:"os"`
+	Arch           string          `json:"arch"`
+	OwnerUserID    string          `json:"owner_user_id"`
+	Online         bool            `json:"online"`
+	LastSeenAt     *time.Time      `json:"last_seen_at,omitempty"`
+	Workspaces     []WorkspaceSpec `json:"workspaces"`
+	WorkspaceRoots []string        `json:"workspace_roots,omitempty"`
+	Bots           []BotSpec       `json:"bots"`
+	CreatedAt      time.Time       `json:"created_at"`
+	RevokedAt      *time.Time      `json:"revoked_at,omitempty"`
 }
 
 type NodePairingCode struct {
@@ -281,26 +283,39 @@ type RunnerEnvelope struct {
 }
 
 type RunnerHello struct {
-	Name       string          `json:"name"`
-	OS         string          `json:"os"`
-	Arch       string          `json:"arch"`
-	Workspaces []WorkspaceSpec `json:"workspaces"`
-	Bots       []BotSpec       `json:"bots"`
+	Name           string          `json:"name"`
+	OS             string          `json:"os"`
+	Arch           string          `json:"arch"`
+	Workspaces     []WorkspaceSpec `json:"workspaces"`
+	WorkspaceRoots []string        `json:"workspace_roots,omitempty"`
+	Bots           []BotSpec       `json:"bots"`
+}
+
+type GitSyncContext struct {
+	Enabled        bool   `json:"enabled"`
+	GiteaURL       string `json:"gitea_url"`
+	GiteaToken     string `json:"gitea_token"`
+	Owner          string `json:"owner"`
+	RepoName       string `json:"repo_name,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	PreSyncBranch  string `json:"pre_sync_branch,omitempty"`
+	AutoCreateRepo bool   `json:"auto_create_repo"`
 }
 
 type AttemptDispatch struct {
-	AttemptID          string       `json:"attempt_id"`
-	TaskID             string       `json:"task_id"`
-	RoomID             string       `json:"room_id"`
-	Stage              string       `json:"stage"`
-	BotID              string       `json:"bot_id"`
-	BotKind            string       `json:"bot_kind"`
-	WorkspaceID        string       `json:"workspace_id,omitempty"`
-	Instruction        string       `json:"instruction"`
-	PlanText           string       `json:"plan_text,omitempty"`
-	DeliveryArtifactID string       `json:"delivery_artifact_id,omitempty"`
-	ContinueSession    bool         `json:"continue_session"`
-	Attachments        []Attachment `json:"attachments,omitempty"`
+	AttemptID          string          `json:"attempt_id"`
+	TaskID             string          `json:"task_id"`
+	RoomID             string          `json:"room_id"`
+	Stage              string          `json:"stage"`
+	BotID              string          `json:"bot_id"`
+	BotKind            string          `json:"bot_kind"`
+	WorkspaceID        string          `json:"workspace_id,omitempty"`
+	Instruction        string          `json:"instruction"`
+	PlanText           string          `json:"plan_text,omitempty"`
+	DeliveryArtifactID string          `json:"delivery_artifact_id,omitempty"`
+	ContinueSession    bool            `json:"continue_session"`
+	Attachments        []Attachment    `json:"attachments,omitempty"`
+	GitSync            *GitSyncContext `json:"git_sync,omitempty"`
 }
 
 type AttemptAck struct {
@@ -368,4 +383,49 @@ type CodexReadPlansResult struct {
 	Items     []CodexPlanItem `json:"items,omitempty"`
 	Cursor    string          `json:"cursor,omitempty"`
 	Error     string          `json:"error,omitempty"`
+}
+
+type RunnerWorkspaceUpdate struct {
+	RequestID string `json:"request_id"`
+	Action    string `json:"action"` // add | remove | add_root | remove_root | refresh
+	ID        string `json:"id,omitempty"`
+	Label     string `json:"label,omitempty"`
+	Path      string `json:"path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
+}
+
+type RunnerWorkspaceResult struct {
+	RequestID string `json:"request_id"`
+	Error     string `json:"error,omitempty"`
+}
+
+type GitSyncRequest struct {
+	RequestID   string `json:"request_id"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	RepoName    string `json:"repo_name"`
+	Branch      string `json:"branch"`
+	GiteaURL    string `json:"gitea_url"`
+	GiteaToken  string `json:"gitea_token"`
+	Owner       string `json:"owner"`
+}
+
+type GitSyncResult struct {
+	RequestID   string `json:"request_id"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	Branch      string `json:"branch,omitempty"`
+	Commit      string `json:"commit,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type GiteaConfig struct {
+	Enabled        bool   `json:"enabled"`
+	URL            string `json:"url"`
+	Token          string `json:"token,omitempty"`
+	TokenSet       bool   `json:"token_set"`
+	Owner          string `json:"owner"`
+	AutoCreateRepo bool   `json:"auto_create_repo"`
+	AutoSyncCode   bool   `json:"auto_sync_code"`
+	AutoArchive    bool   `json:"auto_archive"`
+	ArchiveRepo    string `json:"archive_repo"`
 }

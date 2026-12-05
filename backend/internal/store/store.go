@@ -302,6 +302,8 @@ CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id);
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
+	// Idempotent column migrations for existing databases
+	_, _ = s.db.Exec(`ALTER TABLE nodes ADD COLUMN workspace_roots_json TEXT NOT NULL DEFAULT '[]'`)
 	return nil
 }
 

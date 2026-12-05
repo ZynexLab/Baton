@@ -3,6 +3,7 @@ import type {
   BotBinding,
   EmojiEntry,
   EndpointConfig,
+  GiteaConfig,
   Invite,
   Message,
   NodeDevice,
@@ -351,6 +352,59 @@ export class BatonAPI {
 
   revokeNode(nodeId: string) {
     return this.request<{ ok: boolean }>(`/v1/nodes/${nodeId}`, { method: 'DELETE' });
+  }
+
+  updateNodeWorkspaces(
+    nodeId: string,
+    payload: {
+      action: 'add' | 'remove' | 'add_root' | 'remove_root' | 'refresh';
+      id?: string;
+      label?: string;
+      path?: string;
+      read_only?: boolean;
+    },
+  ) {
+    return this.request<NodeDevice>(`/v1/nodes/${nodeId}/workspaces`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getGiteaConfig() {
+    return this.request<GiteaConfig>('/v1/gitea/config');
+  }
+
+  saveGiteaConfig(cfg: Partial<GiteaConfig>) {
+    return this.request<GiteaConfig>('/v1/gitea/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    });
+  }
+
+  testGiteaConfig(cfg?: { url?: string; token?: string; owner?: string; archive_repo?: string }) {
+    return this.request<{ ok: boolean; username: string; owner: string; url: string; archive_url?: string }>(
+      '/v1/gitea/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(cfg || {}),
+      },
+    );
+  }
+
+  syncGiteaToNode(payload: {
+    room_id?: string;
+    node_id: string;
+    workspace_id?: string;
+    repo_name: string;
+    branch: string;
+  }) {
+    return this.request<{ workspace_id?: string; branch?: string; commit?: string; summary?: string }>(
+      '/v1/gitea/sync-to-node',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
   }
 
   readCodexPlans(nodeId: string, link: string, cursor = '') {

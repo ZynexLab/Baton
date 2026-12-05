@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BellOff, Cpu, Globe, LogOut, Moon, Play, Plus, Power, Server, Smartphone, Square, Sun, Trash2, UserPlus, Wifi } from 'lucide-react';
+import { Bell, BellOff, Cpu, ExternalLink, GitBranch, Globe, LogOut, Moon, Play, Plus, Power, Server, Smartphone, Square, Sun, Trash2, UserPlus, Wifi } from 'lucide-react';
 import { api, getEndpoints, saveEndpoints } from '../api';
 import {
   disableNativePush,
@@ -9,7 +9,7 @@ import {
   isTauriApp,
   type PushSupportState,
 } from '../notifications';
-import type { Invite, ServerInfo, SessionInfo, User } from '../types';
+import type { GiteaConfig, Invite, ServerInfo, SessionInfo, User } from '../types';
 
 interface AdminViewProps {
   user: User;
@@ -44,6 +44,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [runnerStatus, setRunnerStatus] = useState<{ running: boolean; pid?: number; binary?: string; detail?: string } | null>(null);
   const [runnerBusy, setRunnerBusy] = useState(false);
 
+  // Private Gitea Auto-Sync & Mode B Archive config
+  const [gitea, setGitea] = useState<GiteaConfig>({
+    enabled: false,
+    url: '',
+    token: '',
+    token_set: false,
+    owner: '',
+    auto_create_repo: true,
+    auto_sync_code: true,
+    auto_archive: true,
+    archive_repo: 'baton-archive',
+  });
+  const [giteaBusy, setGiteaBusy] = useState(false);
+  const [giteaMsg, setGiteaMsg] = useState<{ ok: boolean; text: string; url?: string } | null>(null);
+
   const loadDesktopState = async () => {
     if (!tauriDesktop) return;
     const auto = await invokeTauri<{ enabled: boolean }>('get_autostart_status');
@@ -57,8 +72,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
       const s = await api.listSessions();
       setSessions(s.sessions || []);
       if (user.role === 'admin') {
-        const inv = await api.listInvites();
+        const [inv, gt] = await Promise.all([api.listInvites(), api.getGiteaConfig().catch(() => null)]);
         setInvites(inv.invites || []);
+        if (gt) {
+          setGitea({ ...gt, token: '' });
+        }
       }
       setPushState(await getNativePushState());
       await loadDesktopState();
@@ -280,6 +298,161 @@ export const AdminView: React.FC<AdminViewProps> = ({
             {savedMsg && <span style={{ fontSize: 12.5, color: 'var(--green)' }}>{savedMsg}</span>}
           </div>
         </div>
+
+        {/* Private Gitea Auto-Sync & Mode B Knowledge Archive (Admin only) */}
+        {user.role === 'admin' && (
+          <div className="panel-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <GitBranch size={15} /> 私有 Gitea 自动同步与归档（Mode B）
+              </strong>
+              <span className="conn-pill">
+                <span className={`dot ${gitea.enabled && gitea.token_set ? 'green' : 'amber'}`} />
+                {gitea.enabled && gitea.token_set
+                  ? `已启用${gitea.owner ? ` · ${gitea.owner}` : ''}`
+                  : '未启用'}
+              </span>
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 12 }}>
+              Windows 与 Mac 经由 NAS 中枢协作时：代码修改自动推送到隔离分支 <code>baton/&lt;task_id&gt;</code>（绝不触碰 <code>main</code>），方案/交付/审核与 Diff 自动归档到总仓。
+            </div>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 560, marginBottom: 12, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={gitea.enabled}
+                onChange={(e) => setGitea({ ...gitea, enabled: e.target.checked })}
+              />
+              启用私有 Gitea 跨设备同步与自动归档
+            </label>
+
+            <div className="field">
+              <label>私有 Gitea 地址</label>
+              <input
+                className="input"
+                placeholder="例如 http://192.168.1.x:3000"
+                value={gitea.url}
+                onChange={(e) => setGitea({ ...gitea, url: e.target.value })}
+              />
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="field">
+                <label>
+                  Access Token {gitea.token_set && <span style={{ color: 'var(--green)', fontWeight: 600 }}>（已保存）</span>}
+                </label>
+                <input
+                  className="input"
+                  type="password"
+                  placeholder={gitea.token_set ? '留空保持当前 Token 不变' : '在 Gitea 设置 → 应用中生成'}
+                  value={gitea.token || ''}
+                  onChange={(e) => setGitea({ ...gitea, token: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>知识与交付归档总仓名</label>
+                <input
+                  className="input"
+                  placeholder="baton-archive"
+                  value={gitea.archive_repo}
+                  onChange={(e) => setGitea({ ...gitea, archive_repo: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12, fontSize: 12.5 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={gitea.auto_sync_code}
+                  onChange={(e) => setGitea({ ...gitea, auto_sync_code: e.target.checked })}
+                />
+                Agent 代码修改完成后自动提交并推送 <code>baton/&lt;task_id&gt;</code> 分支
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={gitea.auto_create_repo}
+                  onChange={(e) => setGitea({ ...gitea, auto_create_repo: e.target.checked })}
+                />
+                目标项目在私有 Gitea 尚无仓库时自动创建同名私有仓
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={gitea.auto_archive}
+                  onChange={(e) => setGitea({ ...gitea, auto_archive: e.target.checked })}
+                />
+                方案、交付说明、审核结论与 Diff 自动归档到总仓（Mode B）
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={giteaBusy}
+                onClick={async () => {
+                  setGiteaBusy(true);
+                  setGiteaMsg(null);
+                  try {
+                    const saved = await api.saveGiteaConfig(gitea);
+                    setGitea({ ...saved, token: '' });
+                    setGiteaMsg({ ok: true, text: `配置已保存${saved.owner ? `（已识别账号 ${saved.owner}）` : ''}` });
+                  } catch (err: any) {
+                    setGiteaMsg({ ok: false, text: err.message || '保存失败' });
+                  } finally {
+                    setGiteaBusy(false);
+                  }
+                }}
+              >
+                保存 Gitea 配置
+              </button>
+              <button
+                className="btn btn-secondary btn-sm"
+                disabled={giteaBusy}
+                onClick={async () => {
+                  setGiteaBusy(true);
+                  setGiteaMsg(null);
+                  try {
+                    const res = await api.testGiteaConfig({
+                      url: gitea.url,
+                      token: gitea.token,
+                      owner: gitea.owner,
+                      archive_repo: gitea.archive_repo,
+                    });
+                    setGitea((prev) => ({ ...prev, owner: res.owner || res.username }));
+                    setGiteaMsg({
+                      ok: true,
+                      text: `连接成功！已认证为 @${res.username}，归档仓已就绪`,
+                      url: res.archive_url,
+                    });
+                  } catch (err: any) {
+                    setGiteaMsg({ ok: false, text: err.message || '连接测试失败' });
+                  } finally {
+                    setGiteaBusy(false);
+                  }
+                }}
+              >
+                测试连接并初始化归档仓
+              </button>
+              {giteaMsg && (
+                <span style={{ fontSize: 12.5, color: giteaMsg.ok ? 'var(--green)' : 'var(--red)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {giteaMsg.text}
+                  {giteaMsg.url && (
+                    <a
+                      href={giteaMsg.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                    >
+                      打开归档仓 <ExternalLink size={12} />
+                    </a>
+                  )}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Invites (Admin only) */}
         {user.role === 'admin' && (

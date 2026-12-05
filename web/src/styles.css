@@ -1170,3 +1170,79 @@ button {
     padding-bottom: calc(12px + env(safe-area-inset-bottom));
   }
 }
+
+/* Peer Devices Quick Strip in Sidebar */
+.sidebar-devices {
+  margin: 0 12px 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.sidebar-devices-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  margin-bottom: 6px;
+}
+
+.sidebar-devices-link {
+  font-size: 11px;
+  color: var(--accent);
+  font-weight: 500;
+  padding: 0 2px;
+}
+
+.sidebar-devices-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.device-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  max-width: 100%;
+  transition: all 0.14s ease;
+}
+
+.device-pill.online {
+  color: var(--text-primary);
+}
+
+.device-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.device-pill-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+
+.gitea-sync-pill {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}

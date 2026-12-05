@@ -40,6 +40,12 @@ type Server struct {
 	codexMu      sync.Mutex
 	codexPending map[string]chan protocol.CodexReadPlansResult
 
+	wsUpdateMu      sync.Mutex
+	wsUpdatePending map[string]chan protocol.RunnerWorkspaceResult
+
+	gitSyncMu      sync.Mutex
+	gitSyncPending map[string]chan protocol.GitSyncResult
+
 	vapidKeys  push.VAPIDKeys
 	pushClient *http.Client
 }
@@ -62,11 +68,13 @@ func NewServer(st *store.Store, cfg Config) *Server {
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
-		clients:      make(map[*clientConn]struct{}),
-		runners:      make(map[string]*runnerConn),
-		codexPending: make(map[string]chan protocol.CodexReadPlansResult),
-		vapidKeys:    vapidKeys,
-		pushClient:   &http.Client{Timeout: 12 * time.Second},
+		clients:         make(map[*clientConn]struct{}),
+		runners:         make(map[string]*runnerConn),
+		codexPending:    make(map[string]chan protocol.CodexReadPlansResult),
+		wsUpdatePending: make(map[string]chan protocol.RunnerWorkspaceResult),
+		gitSyncPending:  make(map[string]chan protocol.GitSyncResult),
+		vapidKeys:       vapidKeys,
+		pushClient:      &http.Client{Timeout: 12 * time.Second},
 	}
 	s.registerRoutes()
 	return s
@@ -158,7 +166,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/nodes", s.requireUser(s.handleListNodes))
 	s.mux.HandleFunc("PATCH /v1/nodes/{id}", s.requireUser(s.handleRenameNode))
 	s.mux.HandleFunc("DELETE /v1/nodes/{id}", s.requireAdmin(s.handleRevokeNode))
+	s.mux.HandleFunc("POST /v1/nodes/{id}/workspaces", s.requireUser(s.handleNodeWorkspaceUpdate))
 	s.mux.HandleFunc("POST /v1/nodes/{id}/codex-plans", s.requireUser(s.handleCodexPlans))
+
+	// Private Gitea Auto-Sync & Mode B Knowledge Archive
+	s.mux.HandleFunc("GET /v1/gitea/config", s.requireUser(s.handleGetGiteaConfig))
+	s.mux.HandleFunc("PUT /v1/gitea/config", s.requireAdmin(s.handleSaveGiteaConfig))
+	s.mux.HandleFunc("POST /v1/gitea/test", s.requireAdmin(s.handleTestGiteaConfig))
+	s.mux.HandleFunc("POST /v1/gitea/sync-to-node", s.requireUser(s.handleGiteaSyncToNode))
 
 	s.mux.HandleFunc("POST /v1/rooms/{id}/bindings", s.requireUser(s.handleCreateBinding))
 	s.mux.HandleFunc("DELETE /v1/rooms/{id}/bindings/{bindingId}", s.requireUser(s.handleDeleteBinding))

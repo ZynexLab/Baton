@@ -86,6 +86,26 @@ func (s *Server) dispatchToNode(nodeID string, d *protocol.AttemptDispatch) bool
 	if rc == nil {
 		return false
 	}
+	if d.GitSync == nil {
+		gcfg := s.store.GetGiteaConfig()
+		if gcfg.Enabled && gcfg.AutoSyncCode && gcfg.URL != "" && gcfg.Token != "" {
+			prevRepo, prevBranch := s.store.GetLastTaskGiteaBranch(d.TaskID)
+			branch := "baton/" + d.TaskID
+			if prevBranch != "" {
+				branch = prevBranch
+			}
+			d.GitSync = &protocol.GitSyncContext{
+				Enabled:        true,
+				GiteaURL:       gcfg.URL,
+				GiteaToken:     gcfg.Token,
+				Owner:          gcfg.Owner,
+				RepoName:       prevRepo,
+				Branch:         branch,
+				PreSyncBranch:  prevBranch,
+				AutoCreateRepo: gcfg.AutoCreateRepo,
+			}
+		}
+	}
 	if err := rc.sendEnvelope("attempt.dispatch", d); err != nil {
 		log.Printf("[hub] dispatch %s to node %s failed: %v", d.AttemptID, nodeID, err)
 		return false
@@ -366,6 +386,7 @@ func (s *Server) handleRunnerMessage(nodeID string, env protocol.RunnerEnvelope)
 						Tag:     "attempt-" + res.AttemptID,
 						Urgency: urgency,
 					})
+					s.archiveMessageToGitea(ev.RoomID, msg, res.DeliveryArtifactID)
 				}
 			}
 		}
@@ -380,6 +401,30 @@ func (s *Server) handleRunnerMessage(nodeID string, env protocol.RunnerEnvelope)
 			ch := s.codexPending[res.RequestID]
 			delete(s.codexPending, res.RequestID)
 			s.codexMu.Unlock()
+			if ch != nil {
+				ch <- res
+			}
+		}
+
+	case "runner.workspace_result":
+		var res protocol.RunnerWorkspaceResult
+		if json.Unmarshal(env.Payload, &res) == nil && res.RequestID != "" {
+			s.wsUpdateMu.Lock()
+			ch := s.wsUpdatePending[res.RequestID]
+			delete(s.wsUpdatePending, res.RequestID)
+			s.wsUpdateMu.Unlock()
+			if ch != nil {
+				ch <- res
+			}
+		}
+
+	case "git.sync_result":
+		var res protocol.GitSyncResult
+		if json.Unmarshal(env.Payload, &res) == nil && res.RequestID != "" {
+			s.gitSyncMu.Lock()
+			ch := s.gitSyncPending[res.RequestID]
+			delete(s.gitSyncPending, res.RequestID)
+			s.gitSyncMu.Unlock()
 			if ch != nil {
 				ch <- res
 			}

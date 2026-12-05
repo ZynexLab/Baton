@@ -21,13 +21,16 @@ import (
 	"github.com/ZynexLab/Baton/backend/internal/adapters"
 	"github.com/ZynexLab/Baton/backend/internal/bots"
 	"github.com/ZynexLab/Baton/backend/internal/evidence"
+	"github.com/ZynexLab/Baton/backend/internal/gitea"
 	"github.com/ZynexLab/Baton/backend/internal/protocol"
 	"github.com/gorilla/websocket"
 )
 
 type Runner struct {
-	cfg   *Config
-	state *LocalState
+	cfgMu   sync.Mutex
+	cfg     *Config
+	cfgPath string
+	state   *LocalState
 
 	connMu       sync.Mutex
 	ws           *websocket.Conn
@@ -43,6 +46,12 @@ type Runner struct {
 	wsLocks   map[string]*sync.Mutex
 
 	plugins map[string]bots.Manifest
+}
+
+func (r *Runner) SetConfigPath(path string) {
+	r.cfgMu.Lock()
+	r.cfgPath = path
+	r.cfgMu.Unlock()
 }
 
 func New(cfg *Config) (*Runner, error) {
@@ -77,12 +86,18 @@ func (r *Runner) reloadPlugins() {
 
 func (r *Runner) buildHello() protocol.RunnerHello {
 	r.reloadPlugins()
-	wsSpecs := make([]protocol.WorkspaceSpec, 0, len(r.cfg.Workspaces))
-	for _, w := range r.cfg.Workspaces {
+	r.cfgMu.Lock()
+	effWS := r.cfg.EffectiveWorkspaces()
+	roots := append([]string(nil), r.cfg.WorkspaceRoots...)
+	r.cfgMu.Unlock()
+
+	wsSpecs := make([]protocol.WorkspaceSpec, 0, len(effWS))
+	for _, w := range effWS {
 		wsSpecs = append(wsSpecs, protocol.WorkspaceSpec{
-			ID:       w.ID,
-			Label:    w.Label,
-			ReadOnly: w.ReadOnly,
+			ID:             w.ID,
+			Label:          w.Label,
+			ReadOnly:       w.ReadOnly,
+			AutoDiscovered: w.AutoDiscovered,
 		})
 	}
 
@@ -118,7 +133,7 @@ func (r *Runner) buildHello() protocol.RunnerHello {
 			Name:              actor.name,
 			Kind:              actor.id,
 			Description:       actor.desc,
-			RequiresWorkspace: true,
+			RequiresWorkspace: false,
 			Available:         avail,
 			AuthReady:         avail,
 			StatusNote:        note,
@@ -155,11 +170,12 @@ func (r *Runner) buildHello() protocol.RunnerHello {
 	}
 
 	return protocol.RunnerHello{
-		Name:       r.cfg.Name,
-		OS:         runtime.GOOS,
-		Arch:       runtime.GOARCH,
-		Workspaces: wsSpecs,
-		Bots:       botSpecs,
+		Name:           r.cfg.Name,
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+		Workspaces:     wsSpecs,
+		WorkspaceRoots: roots,
+		Bots:           botSpecs,
 	}
 }
 
@@ -396,7 +412,197 @@ func (r *Runner) handleHubMessage(ctx context.Context, env protocol.RunnerEnvelo
 				_ = r.sendEnvelope("codex.plans_result", res)
 			}()
 		}
+	case "runner.workspace_update":
+		var req protocol.RunnerWorkspaceUpdate
+		if json.Unmarshal(env.Payload, &req) == nil {
+			go r.handleWorkspaceUpdate(req)
+		}
+	case "git.sync":
+		var req protocol.GitSyncRequest
+		if json.Unmarshal(env.Payload, &req) == nil {
+			go r.handleGitSync(ctx, req)
+		}
 	}
+}
+
+func (r *Runner) handleWorkspaceUpdate(req protocol.RunnerWorkspaceUpdate) {
+	errMsg := ""
+	r.cfgMu.Lock()
+	switch req.Action {
+	case "add":
+		p := strings.TrimSpace(req.Path)
+		if p == "" {
+			errMsg = "目录路径不能为空"
+		} else if abs, err := filepath.Abs(p); err != nil {
+			errMsg = err.Error()
+		} else if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			errMsg = fmt.Sprintf("目录不存在或不可访问: %s", abs)
+		} else {
+			wsID := strings.TrimSpace(req.ID)
+			if wsID == "" {
+				wsID = strings.ToLower(strings.ReplaceAll(filepath.Base(abs), " ", "-"))
+			}
+			wsLabel := strings.TrimSpace(req.Label)
+			if wsLabel == "" {
+				wsLabel = filepath.Base(abs)
+			}
+			updated := false
+			for i := range r.cfg.Workspaces {
+				if r.cfg.Workspaces[i].ID == wsID {
+					r.cfg.Workspaces[i].Label = wsLabel
+					r.cfg.Workspaces[i].Path = abs
+					r.cfg.Workspaces[i].ReadOnly = req.ReadOnly
+					updated = true
+				}
+			}
+			if !updated {
+				r.cfg.Workspaces = append(r.cfg.Workspaces, WorkspaceConfig{
+					ID: wsID, Label: wsLabel, Path: abs, ReadOnly: req.ReadOnly,
+				})
+			}
+		}
+	case "remove":
+		targetID := strings.TrimSpace(req.ID)
+		filtered := r.cfg.Workspaces[:0]
+		for _, w := range r.cfg.Workspaces {
+			if w.ID != targetID {
+				filtered = append(filtered, w)
+			}
+		}
+		r.cfg.Workspaces = filtered
+	case "add_root":
+		p := strings.TrimSpace(req.Path)
+		if p == "" {
+			errMsg = "扫描根目录路径不能为空"
+		} else if abs, err := filepath.Abs(p); err != nil {
+			errMsg = err.Error()
+		} else if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			errMsg = fmt.Sprintf("根目录不存在: %s", abs)
+		} else {
+			exists := false
+			for _, cur := range r.cfg.WorkspaceRoots {
+				if strings.EqualFold(cur, abs) {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				r.cfg.WorkspaceRoots = append(r.cfg.WorkspaceRoots, abs)
+			}
+		}
+	case "remove_root":
+		targetPath := strings.TrimSpace(req.Path)
+		filtered := r.cfg.WorkspaceRoots[:0]
+		for _, cur := range r.cfg.WorkspaceRoots {
+			if !strings.EqualFold(cur, targetPath) {
+				filtered = append(filtered, cur)
+			}
+		}
+		r.cfg.WorkspaceRoots = filtered
+	case "refresh":
+		// Just rebuild & re-send runner.hello
+	default:
+		errMsg = "不支持的操作类型: " + req.Action
+	}
+
+	if errMsg == "" && req.Action != "refresh" && r.cfgPath != "" {
+		if err := SaveConfig(r.cfgPath, r.cfg); err != nil {
+			errMsg = "保存 runner.yaml 失败: " + err.Error()
+		}
+	}
+	r.cfgMu.Unlock()
+
+	if errMsg == "" {
+		_ = r.sendEnvelope("runner.hello", r.buildHello())
+	}
+	_ = r.sendEnvelope("runner.workspace_result", protocol.RunnerWorkspaceResult{
+		RequestID: req.RequestID,
+		Error:     errMsg,
+	})
+}
+
+func (r *Runner) handleGitSync(ctx context.Context, req protocol.GitSyncRequest) {
+	r.cfgMu.Lock()
+	eff := r.cfg.EffectiveWorkspaces()
+	r.cfgMu.Unlock()
+
+	var target *WorkspaceConfig
+	if req.WorkspaceID != "" {
+		for i := range eff {
+			if eff[i].ID == req.WorkspaceID {
+				target = &eff[i]
+				break
+			}
+		}
+	}
+	if target == nil && req.RepoName != "" {
+		for i := range eff {
+			if strings.EqualFold(inferRepoName(eff[i].Path, eff[i].ID), req.RepoName) ||
+				strings.EqualFold(eff[i].ID, req.RepoName) ||
+				strings.EqualFold(filepath.Base(eff[i].Path), req.RepoName) {
+				target = &eff[i]
+				break
+			}
+		}
+	}
+	if target == nil {
+		r.cfgMu.Lock()
+		var firstRoot string
+		if len(r.cfg.WorkspaceRoots) > 0 {
+			firstRoot = r.cfg.WorkspaceRoots[0]
+		}
+		r.cfgMu.Unlock()
+
+		if firstRoot != "" && req.RepoName != "" {
+			destDir := filepath.Join(firstRoot, gitea.SafeRepoSlug(req.RepoName))
+			if _, statErr := os.Stat(destDir); os.IsNotExist(statErr) {
+				sha, sum, err := CloneBranchFromGitea(ctx, destDir, req.GiteaURL, req.GiteaToken, req.Owner, req.RepoName, req.Branch)
+				if err != nil {
+					_ = r.sendEnvelope("git.sync_result", protocol.GitSyncResult{
+						RequestID: req.RequestID,
+						Error:     "自动克隆仓库失败: " + err.Error(),
+					})
+					return
+				}
+				_ = r.sendEnvelope("runner.hello", r.buildHello())
+				_ = r.sendEnvelope("git.sync_result", protocol.GitSyncResult{
+					RequestID:   req.RequestID,
+					WorkspaceID: gitea.SafeRepoSlug(req.RepoName),
+					Branch:      req.Branch,
+					Commit:      sha,
+					Summary:     sum,
+				})
+				return
+			}
+		}
+
+		_ = r.sendEnvelope("git.sync_result", protocol.GitSyncResult{
+			RequestID: req.RequestID,
+			Error:     fmt.Sprintf("设备 %s 上未找到匹配仓库 %q 的本地工作区（可先在设备页添加对应目录或代码根目录）", r.cfg.Name, req.RepoName),
+		})
+		return
+	}
+
+	mu := r.workspaceLock(target.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sha, sum, err := SyncFromGitea(ctx, target.Path, req.GiteaURL, req.GiteaToken, req.Owner, req.RepoName, req.Branch)
+	if err != nil {
+		_ = r.sendEnvelope("git.sync_result", protocol.GitSyncResult{
+			RequestID:   req.RequestID,
+			WorkspaceID: target.ID,
+			Error:       err.Error(),
+		})
+		return
+	}
+	_ = r.sendEnvelope("git.sync_result", protocol.GitSyncResult{
+		RequestID:   req.RequestID,
+		WorkspaceID: target.ID,
+		Branch:      req.Branch,
+		Commit:      sha,
+		Summary:     sum,
+	})
 }
 
 func (r *Runner) workspaceLock(wsID string) *sync.Mutex {
@@ -418,9 +624,13 @@ func (r *Runner) resolveWorkspace(wsID string) (*WorkspaceConfig, error) {
 	if wsID == "" {
 		return nil, nil
 	}
-	for i := range r.cfg.Workspaces {
-		if r.cfg.Workspaces[i].ID == wsID {
-			return &r.cfg.Workspaces[i], nil
+	r.cfgMu.Lock()
+	eff := r.cfg.EffectiveWorkspaces()
+	r.cfgMu.Unlock()
+	for i := range eff {
+		if eff[i].ID == wsID {
+			w := eff[i]
+			return &w, nil
 		}
 	}
 	return nil, fmt.Errorf("未在 Runner 中找到工作区 %s", wsID)
@@ -592,13 +802,27 @@ func (r *Runner) executeAttempt(parentCtx context.Context, d protocol.AttemptDis
 	}
 
 	// Native AI Agent Execution (codex / dsh / antigravity)
+	// Allow workspace-free direct chat by falling back to an isolated per-runner scratch directory
+	realWorkspace := wsPath != ""
 	if wsPath == "" {
-		r.finishAttempt(protocol.AttemptResult{AttemptID: d.AttemptID, Seq: seq.Add(1), State: protocol.AttemptFailed, Error: "该 Agent 机器人必须绑定一个本地工作区目录"})
-		return
+		scratchDir := filepath.Join(r.cfg.DataDir, "scratch")
+		_ = os.MkdirAll(scratchDir, 0o755)
+		wsPath = scratchDir
+	}
+
+	// Pre-run Git sync from private Gitea when continuing/handing off across devices
+	if realWorkspace && d.GitSync != nil && d.GitSync.Enabled && d.GitSync.PreSyncBranch != "" {
+		repoName := d.GitSync.RepoName
+		if repoName == "" {
+			repoName = inferRepoName(wsPath, d.WorkspaceID)
+		}
+		if note, syncErr := PreSyncBranch(runCtx, wsPath, d.GitSync.GiteaURL, d.GitSync.GiteaToken, d.GitSync.Owner, repoName, d.GitSync.PreSyncBranch); syncErr == nil && note != "" {
+			appendLog(note, "")
+		}
 	}
 
 	var beforeSnap *evidence.Snapshot
-	if d.Stage == protocol.StageExecute {
+	if realWorkspace && d.Stage == protocol.StageExecute {
 		appendLog("正在建立执行前工作区快照", "")
 		beforeSnap, _ = evidence.Capture(wsPath)
 	}
@@ -678,6 +902,29 @@ func (r *Runner) executeAttempt(parentCtx context.Context, d protocol.AttemptDis
 		}
 	}
 
+	// Post-run automatic sync of workspace changes to private Gitea on isolated baton/<task_id> branch
+	var gitOutcome *GitPushOutcome
+	if err == nil && realWorkspace && d.GitSync != nil && d.GitSync.Enabled {
+		repoName := d.GitSync.RepoName
+		if repoName == "" {
+			repoName = inferRepoName(wsPath, d.WorkspaceID)
+		}
+		branch := d.GitSync.Branch
+		if branch == "" {
+			branch = "baton/" + d.TaskID
+		}
+		commitMsg := fmt.Sprintf("baton(%s): %s [%s]", d.BotID, truncateCommitTitle(d.Instruction), r.cfg.Name)
+		appendLog("正在同步代码变更至私有 Gitea ("+branch+")", "")
+		if out, gErr := PostSyncPush(runCtx, wsPath, d.GitSync.GiteaURL, d.GitSync.GiteaToken, d.GitSync.Owner, repoName, branch, commitMsg, d.GitSync.AutoCreateRepo); gErr == nil {
+			gitOutcome = out
+			if !out.Skipped && out.HTMLURL != "" {
+				appendLog(fmt.Sprintf("已推送到私有 Gitea: %s@%s (%s)", out.RepoName, out.Branch, out.CommitSHA), "")
+			}
+		} else {
+			appendLog("私有 Gitea 代码推送失败（不影响本地交付）: "+gErr.Error(), "")
+		}
+	}
+
 	logMu.Lock()
 	finalLogs := logBuf.String()
 	logMu.Unlock()
@@ -701,9 +948,16 @@ func (r *Runner) executeAttempt(parentCtx context.Context, d protocol.AttemptDis
 		return
 	}
 
-	meta, _ := json.Marshal(map[string]any{
+	metaMap := map[string]any{
 		"diff_summary": diffSummary,
-	})
+	}
+	if gitOutcome != nil && !gitOutcome.Skipped && gitOutcome.Branch != "" {
+		metaMap["gitea_repo"] = gitOutcome.RepoName
+		metaMap["gitea_branch"] = gitOutcome.Branch
+		metaMap["gitea_commit"] = gitOutcome.CommitSHA
+		metaMap["gitea_url"] = gitOutcome.HTMLURL
+	}
+	meta, _ := json.Marshal(metaMap)
 	r.finishAttempt(protocol.AttemptResult{
 		AttemptID:          d.AttemptID,
 		Seq:                seq.Add(1),
@@ -748,6 +1002,18 @@ func (r *Runner) buildAgentPrompt(d protocol.AttemptDispatch, tmpDir string) str
 	}
 	b.WriteString(d.Instruction)
 	return strings.TrimSpace(b.String())
+}
+
+func truncateCommitTitle(s string) string {
+	line := strings.TrimSpace(strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")[0])
+	r := []rune(line)
+	if len(r) == 0 {
+		return "agent update"
+	}
+	if len(r) > 64 {
+		return string(r[:64]) + "…"
+	}
+	return string(r)
 }
 
 func (r *Runner) finishAttempt(res protocol.AttemptResult) {

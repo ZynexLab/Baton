@@ -17,22 +17,95 @@ import (
 )
 
 type WorkspaceConfig struct {
-	ID       string `yaml:"id"`
-	Label    string `yaml:"label"`
-	Path     string `yaml:"path"`
-	ReadOnly bool   `yaml:"read_only,omitempty"`
+	ID             string `yaml:"id"`
+	Label          string `yaml:"label"`
+	Path           string `yaml:"path"`
+	ReadOnly       bool   `yaml:"read_only,omitempty"`
+	AutoDiscovered bool   `yaml:"-"`
 }
 
 type Config struct {
-	HubURL        string            `yaml:"hub_url"`
-	HubURLs       []string          `yaml:"hub_urls,omitempty"`
-	NodeID        string            `yaml:"node_id"`
-	NodeToken     string            `yaml:"node_token"`
-	Name          string            `yaml:"name"`
-	DataDir       string            `yaml:"data_dir,omitempty"`
-	BotsDir       string            `yaml:"bots_dir,omitempty"`
-	Workspaces    []WorkspaceConfig `yaml:"workspaces"`
-	ToolOverrides map[string]string `yaml:"tool_overrides,omitempty"`
+	HubURL         string            `yaml:"hub_url"`
+	HubURLs        []string          `yaml:"hub_urls,omitempty"`
+	NodeID         string            `yaml:"node_id"`
+	NodeToken      string            `yaml:"node_token"`
+	Name           string            `yaml:"name"`
+	DataDir        string            `yaml:"data_dir,omitempty"`
+	BotsDir        string            `yaml:"bots_dir,omitempty"`
+	Workspaces     []WorkspaceConfig `yaml:"workspaces"`
+	WorkspaceRoots []string          `yaml:"workspace_roots,omitempty"`
+	ToolOverrides  map[string]string `yaml:"tool_overrides,omitempty"`
+}
+
+// EffectiveWorkspaces merges manually configured workspaces with 1-level subdirectories
+// auto-discovered under WorkspaceRoots (e.g. E:\Coding or ~/Code).
+func (c *Config) EffectiveWorkspaces() []WorkspaceConfig {
+	out := make([]WorkspaceConfig, 0, len(c.Workspaces))
+	seenPath := map[string]bool{}
+	seenID := map[string]bool{}
+
+	norm := func(p string) string {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
+		}
+		if runtime.GOOS == "windows" {
+			return strings.ToLower(abs)
+		}
+		return abs
+	}
+
+	for _, w := range c.Workspaces {
+		if w.Path == "" {
+			continue
+		}
+		np := norm(w.Path)
+		seenPath[np] = true
+		seenID[strings.ToLower(w.ID)] = true
+		out = append(out, w)
+	}
+
+	skipNames := map[string]bool{
+		"node_modules": true, "$recycle.bin": true, "system volume information": true, "__pycache__": true,
+	}
+	for _, root := range c.WorkspaceRoots {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasPrefix(name, ".") || skipNames[strings.ToLower(name)] {
+				continue
+			}
+			full := filepath.Join(root, name)
+			np := norm(full)
+			if seenPath[np] {
+				continue
+			}
+			baseID := strings.ToLower(strings.ReplaceAll(name, " ", "-"))
+			id := baseID
+			for idx := 2; seenID[id]; idx++ {
+				id = fmt.Sprintf("%s-%d", baseID, idx)
+			}
+			seenPath[np] = true
+			seenID[id] = true
+			out = append(out, WorkspaceConfig{
+				ID:             id,
+				Label:          name,
+				Path:           full,
+				AutoDiscovered: true,
+			})
+		}
+	}
+	return out
 }
 
 // CandidateHubURLs returns deduplicated Hub URLs in priority order (LAN first, then cloud relay fallback).

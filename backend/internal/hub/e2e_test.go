@@ -491,3 +491,222 @@ func TestAgentDMProactiveBotPushAndFailover(t *testing.T) {
 		t.Fatal("expected native Web Push notification to be delivered for proactive bot message")
 	}
 }
+
+func TestRemoteWorkspacesAndGiteaModeB(t *testing.T) {
+	hubDir := t.TempDir()
+	st, err := store.Open(hubDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	srv := hub.NewServer(st, hub.Config{InstanceName: "Baton-Gitea-Test"})
+	hubTS := httptest.NewServer(srv)
+	defer hubTS.Close()
+
+	// 1. Setup Admin
+	resp, raw := doJSON(t, "POST", hubTS.URL+"/v1/auth/setup", "", map[string]any{
+		"username":     "zynex",
+		"display_name": "Zynex",
+		"password":     "pass1234",
+		"device_name":  "Mac",
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("setup failed: %d %s", resp.StatusCode, raw)
+	}
+	var setupOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(raw, &setupOut)
+	token := setupOut.Token
+
+	// 2. Pair a Runner with 0 initial workspaces & a real config file path
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/nodes/pairing-codes", token, map[string]any{"ttl_minutes": 15})
+	var pc protocol.NodePairingCode
+	_ = json.Unmarshal(raw, &pc)
+
+	rCfg, err := runner.PairWithHub(hubTS.URL, pc.Code, "书房 Windows", nil)
+	if err != nil {
+		t.Fatalf("pair runner: %v", err)
+	}
+	runnerDir := t.TempDir()
+	rCfg.DataDir = runnerDir
+	rCfg.BotsDir = filepath.Join(runnerDir, "bots")
+	cfgPath := filepath.Join(runnerDir, "runner.yaml")
+	if err := runner.SaveConfig(cfgPath, rCfg); err != nil {
+		t.Fatalf("save runner config: %v", err)
+	}
+
+	rInst, err := runner.New(rCfg)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	rInst.SetConfigPath(cfgPath)
+	defer rInst.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = rInst.Run(ctx) }()
+
+	var nodeID string
+	for i := 0; i < 40; i++ {
+		_, raw = doJSON(t, "GET", hubTS.URL+"/v1/nodes", token, nil)
+		var nResp struct {
+			Nodes []protocol.Node `json:"nodes"`
+		}
+		_ = json.Unmarshal(raw, &nResp)
+		if len(nResp.Nodes) == 1 && nResp.Nodes[0].Online && len(nResp.Nodes[0].Bots) > 0 {
+			nodeID = nResp.Nodes[0].ID
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if nodeID == "" {
+		t.Fatal("runner did not come online")
+	}
+
+	// 3. Remotely add a workspace AND a workspace_root with 2 subprojects via HTTP -> WS -> Runner!
+	projA := t.TempDir()
+	codeRoot := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(codeRoot, "alpha-app"), 0o755)
+	_ = os.MkdirAll(filepath.Join(codeRoot, "beta-tool"), 0o755)
+	_ = os.MkdirAll(filepath.Join(codeRoot, ".hidden-dir"), 0o755)
+
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/nodes/"+nodeID+"/workspaces", token, map[string]any{
+		"action": "add",
+		"id":     "proj-a",
+		"label":  "项目A",
+		"path":   projA,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("remote add workspace failed: %d %s", resp.StatusCode, raw)
+	}
+	var updatedNode protocol.Node
+	_ = json.Unmarshal(raw, &updatedNode)
+	if len(updatedNode.Workspaces) != 1 || updatedNode.Workspaces[0].ID != "proj-a" {
+		t.Fatalf("expected proj-a workspace, got %+v", updatedNode.Workspaces)
+	}
+
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/nodes/"+nodeID+"/workspaces", token, map[string]any{
+		"action": "add_root",
+		"path":   codeRoot,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("remote add_root failed: %d %s", resp.StatusCode, raw)
+	}
+	_ = json.Unmarshal(raw, &updatedNode)
+	if len(updatedNode.WorkspaceRoots) != 1 || len(updatedNode.Workspaces) != 3 {
+		t.Fatalf("expected 1 root + 3 workspaces (1 pinned + 2 auto-discovered, excluding .hidden-dir), got roots=%v ws=%+v", updatedNode.WorkspaceRoots, updatedNode.Workspaces)
+	}
+
+	// Remove pinned workspace and verify auto-discovered ones remain
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/nodes/"+nodeID+"/workspaces", token, map[string]any{
+		"action": "remove",
+		"id":     "proj-a",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("remote remove workspace failed: %d %s", resp.StatusCode, raw)
+	}
+	_ = json.Unmarshal(raw, &updatedNode)
+	if len(updatedNode.Workspaces) != 2 {
+		t.Fatalf("expected 2 auto-discovered workspaces remaining, got %+v", updatedNode.Workspaces)
+	}
+
+	// 4. Mock Private Gitea Server & Verify Mode B Auto-Archive!
+	var archivedPaths atomic.Value
+	archivedPaths.Store([]string{})
+	repoCreated := false
+	mockGitea := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "token gitea-secret-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"login": "Zynex"})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/Zynex/baton-archive":
+			if !repoCreated {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "baton-archive", "full_name": "Zynex/baton-archive",
+				"default_branch": "main", "private": true,
+				"html_url": "http://gitea.local/Zynex/baton-archive",
+			})
+		case r.Method == "POST" && r.URL.Path == "/api/v1/user/repos":
+			repoCreated = true
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "baton-archive", "full_name": "Zynex/baton-archive",
+				"default_branch": "main", "private": true,
+				"html_url": "http://gitea.local/Zynex/baton-archive",
+			})
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/contents/"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == "POST" && strings.Contains(r.URL.Path, "/contents/"):
+			cur := archivedPaths.Load().([]string)
+			next := append(append([]string{}, cur...), r.URL.Path)
+			archivedPaths.Store(next)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": map[string]any{"html_url": "http://gitea.local" + r.URL.Path},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGitea.Close()
+
+	// Save & test Gitea config via Hub API
+	resp, raw = doJSON(t, "PUT", hubTS.URL+"/v1/gitea/config", token, map[string]any{
+		"enabled":          true,
+		"url":              mockGitea.URL,
+		"token":            "gitea-secret-tok",
+		"auto_create_repo": true,
+		"auto_sync_code":   true,
+		"auto_archive":     true,
+		"archive_repo":     "baton-archive",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("save gitea config failed: %d %s", resp.StatusCode, raw)
+	}
+	var savedCfg protocol.GiteaConfig
+	_ = json.Unmarshal(raw, &savedCfg)
+	if !savedCfg.TokenSet || savedCfg.Token != "" || savedCfg.Owner != "Zynex" {
+		t.Fatalf("expected masked token + auto-detected owner Zynex, got %+v", savedCfg)
+	}
+
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/gitea/test", token, map[string]any{})
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"username":"Zynex"`) {
+		t.Fatalf("test gitea config failed: %d %s", resp.StatusCode, raw)
+	}
+
+	// Post a plan message in a room and confirm Mode B asynchronously archives it to baton-archive!
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/rooms", token, map[string]any{
+		"kind": "group",
+		"name": "跨设备方案讨论",
+	})
+	var giteaRoom protocol.Room
+	_ = json.Unmarshal(raw, &giteaRoom)
+
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/rooms/"+giteaRoom.ID+"/messages", token, map[string]any{
+		"kind": "plan",
+		"text": "## 跨设备方案\n1. Windows 跑编码\n2. Mac 验收同步分支",
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("post plan failed: %d %s", resp.StatusCode, raw)
+	}
+
+	var gotPaths []string
+	for i := 0; i < 40; i++ {
+		gotPaths = archivedPaths.Load().([]string)
+		if len(gotPaths) > 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(gotPaths) == 0 || !strings.HasSuffix(gotPaths[0], ".md") {
+		t.Fatalf("expected Mode B archiver to commit .md file to baton-archive, got %v", gotPaths)
+	}
+}

@@ -43,6 +43,7 @@ export interface WorkspaceSpec {
   id: string;
   label: string;
   read_only?: boolean;
+  auto_discovered?: boolean;
 }
 
 export interface BotSpec {
@@ -67,8 +68,21 @@ export interface NodeDevice {
   online: boolean;
   last_seen_at?: string;
   workspaces: WorkspaceSpec[];
+  workspace_roots?: string[];
   bots: BotSpec[];
   created_at: string;
+}
+
+export interface GiteaConfig {
+  enabled: boolean;
+  url: string;
+  token?: string;
+  token_set?: boolean;
+  owner: string;
+  auto_create_repo: boolean;
+  auto_sync_code: boolean;
+  auto_archive: boolean;
+  archive_repo: string;
 }
 
 export interface BotBinding {

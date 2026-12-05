@@ -372,6 +372,9 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		RoomID: roomID,
 		Tag:    "msg-" + roomID,
 	})
+	if msg.Kind == protocol.MsgKindPlan {
+		s.archiveMessageToGitea(roomID, msg, "")
+	}
 	writeJSON(w, http.StatusCreated, msg)
 }
 
@@ -993,5 +996,6 @@ func (s *Server) handleBotPostMessage(w http.ResponseWriter, r *http.Request) {
 		Tag:     "bot-" + msg.RoomID,
 		Urgency: "normal",
 	})
+	s.archiveMessageToGitea(msg.RoomID, msg, "")
 	writeJSON(w, http.StatusCreated, msg)
 }

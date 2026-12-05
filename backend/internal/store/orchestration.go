@@ -132,18 +132,19 @@ func (s *Store) UpdateNodeHello(nodeID string, hello protocol.RunnerHello) (*pro
 	defer s.mu.Unlock()
 
 	wsRaw, _ := json.Marshal(hello.Workspaces)
+	rootsRaw, _ := json.Marshal(hello.WorkspaceRoots)
 	botsRaw, _ := json.Marshal(hello.Bots)
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 
 	if hello.Name != "" {
-		_, err := s.db.Exec(`UPDATE nodes SET name = ?, os = ?, arch = ?, workspaces_json = ?, bots_json = ?, last_seen_at = ? WHERE id = ?`,
-			hello.Name, hello.OS, hello.Arch, string(wsRaw), string(botsRaw), nowStr, nodeID)
+		_, err := s.db.Exec(`UPDATE nodes SET name = ?, os = ?, arch = ?, workspaces_json = ?, workspace_roots_json = ?, bots_json = ?, last_seen_at = ? WHERE id = ?`,
+			hello.Name, hello.OS, hello.Arch, string(wsRaw), string(rootsRaw), string(botsRaw), nowStr, nodeID)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		_, err := s.db.Exec(`UPDATE nodes SET os = ?, arch = ?, workspaces_json = ?, bots_json = ?, last_seen_at = ? WHERE id = ?`,
-			hello.OS, hello.Arch, string(wsRaw), string(botsRaw), nowStr, nodeID)
+		_, err := s.db.Exec(`UPDATE nodes SET os = ?, arch = ?, workspaces_json = ?, workspace_roots_json = ?, bots_json = ?, last_seen_at = ? WHERE id = ?`,
+			hello.OS, hello.Arch, string(wsRaw), string(rootsRaw), string(botsRaw), nowStr, nodeID)
 		if err != nil {
 			return nil, err
 		}
@@ -159,12 +160,12 @@ func (s *Store) TouchNodeLastSeen(nodeID string) {
 
 func (s *Store) GetNode(nodeID string, online bool) (*protocol.Node, error) {
 	var n protocol.Node
-	var wsJSON, botsJSON, createdAt string
+	var wsJSON, rootsJSON, botsJSON, createdAt string
 	var lastSeen, revokedAt sql.NullString
 	err := s.db.QueryRow(`
-		SELECT id, name, os, arch, owner_user_id, workspaces_json, bots_json, last_seen_at, created_at, revoked_at
+		SELECT id, name, os, arch, owner_user_id, workspaces_json, COALESCE(workspace_roots_json, '[]'), bots_json, last_seen_at, created_at, revoked_at
 		FROM nodes WHERE id = ?
-	`, nodeID).Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.OwnerUserID, &wsJSON, &botsJSON, &lastSeen, &createdAt, &revokedAt)
+	`, nodeID).Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.OwnerUserID, &wsJSON, &rootsJSON, &botsJSON, &lastSeen, &createdAt, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -172,9 +173,13 @@ func (s *Store) GetNode(nodeID string, online bool) (*protocol.Node, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(wsJSON), &n.Workspaces)
+	_ = json.Unmarshal([]byte(rootsJSON), &n.WorkspaceRoots)
 	_ = json.Unmarshal([]byte(botsJSON), &n.Bots)
 	if n.Workspaces == nil {
 		n.Workspaces = []protocol.WorkspaceSpec{}
+	}
+	if n.WorkspaceRoots == nil {
+		n.WorkspaceRoots = []string{}
 	}
 	if n.Bots == nil {
 		n.Bots = []protocol.BotSpec{}
@@ -188,7 +193,7 @@ func (s *Store) GetNode(nodeID string, online bool) (*protocol.Node, error) {
 
 func (s *Store) ListNodes(onlineNodes map[string]bool) ([]protocol.Node, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, os, arch, owner_user_id, workspaces_json, bots_json, last_seen_at, created_at, revoked_at
+		SELECT id, name, os, arch, owner_user_id, workspaces_json, COALESCE(workspace_roots_json, '[]'), bots_json, last_seen_at, created_at, revoked_at
 		FROM nodes WHERE revoked_at IS NULL ORDER BY created_at DESC
 	`)
 	if err != nil {
@@ -198,15 +203,19 @@ func (s *Store) ListNodes(onlineNodes map[string]bool) ([]protocol.Node, error) 
 	var list []protocol.Node
 	for rows.Next() {
 		var n protocol.Node
-		var wsJSON, botsJSON, createdAt string
+		var wsJSON, rootsJSON, botsJSON, createdAt string
 		var lastSeen, revokedAt sql.NullString
-		if err := rows.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.OwnerUserID, &wsJSON, &botsJSON, &lastSeen, &createdAt, &revokedAt); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.OwnerUserID, &wsJSON, &rootsJSON, &botsJSON, &lastSeen, &createdAt, &revokedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(wsJSON), &n.Workspaces)
+		_ = json.Unmarshal([]byte(rootsJSON), &n.WorkspaceRoots)
 		_ = json.Unmarshal([]byte(botsJSON), &n.Bots)
 		if n.Workspaces == nil {
 			n.Workspaces = []protocol.WorkspaceSpec{}
+		}
+		if n.WorkspaceRoots == nil {
+			n.WorkspaceRoots = []string{}
 		}
 		if n.Bots == nil {
 			n.Bots = []protocol.BotSpec{}
