@@ -3,6 +3,9 @@ package hub_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -11,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -320,5 +324,170 @@ func TestEvidenceDiffExcludesSecrets(t *testing.T) {
 	}
 	if !strings.Contains(delta.UnifiedDiff, `+func main() { println("hi") }`) || !strings.Contains(delta.UnifiedDiff, "+created") {
 		t.Fatalf("unexpected diff:\n%s", delta.UnifiedDiff)
+	}
+}
+
+func TestAgentDMProactiveBotPushAndFailover(t *testing.T) {
+	hubDir := t.TempDir()
+	st, err := store.Open(hubDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	srv := hub.NewServer(st, hub.Config{InstanceName: "Baton-Agent-Test"})
+	hubTS := httptest.NewServer(srv)
+	defer hubTS.Close()
+
+	// 1. Setup Admin
+	resp, raw := doJSON(t, "POST", hubTS.URL+"/v1/auth/setup", "", map[string]any{
+		"username":     "zynex",
+		"display_name": "Zynex",
+		"password":     "pass1234",
+		"device_name":  "Desktop",
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("setup failed: %d %s", resp.StatusCode, raw)
+	}
+	var setupOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(raw, &setupOut)
+	token := setupOut.Token
+
+	// 2. Register a mock Web Push endpoint & subscribe via /v1/push/subscribe
+	var pushHits atomic.Int32
+	mockPush := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Encoding") == "aes128gcm" && strings.HasPrefix(r.Header.Get("Authorization"), "vapid t=") {
+			pushHits.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer mockPush.Close()
+
+	resp, raw = doJSON(t, "GET", hubTS.URL+"/v1/push/vapid-public-key", "", nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"enabled":true`) {
+		t.Fatalf("vapid key check failed: %d %s", resp.StatusCode, raw)
+	}
+
+	uaPriv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	authSec := make([]byte, 16)
+	_, _ = rand.Read(authSec)
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/push/subscribe", token, map[string]any{
+		"endpoint":    mockPush.URL + "/sub/1",
+		"device_name": "iPhone PWA",
+		"keys": map[string]string{
+			"p256dh": base64.RawURLEncoding.EncodeToString(uaPriv.PublicKey().Bytes()),
+			"auth":   base64.RawURLEncoding.EncodeToString(authSec),
+		},
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("push subscribe failed: %d %s", resp.StatusCode, raw)
+	}
+
+	// 3. Pair Runner with multi-hub failover (dead LAN URL first, live Hub URL second!)
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/nodes/pairing-codes", token, map[string]any{"ttl_minutes": 15})
+	var pc protocol.NodePairingCode
+	_ = json.Unmarshal(raw, &pc)
+
+	rCfg, err := runner.PairWithHubs([]string{"http://127.0.0.1:1", hubTS.URL}, pc.Code, "NAS 常驻节点", nil)
+	if err != nil {
+		t.Fatalf("multi-hub pair failed: %v", err)
+	}
+	rCfg.DataDir = t.TempDir()
+	rCfg.BotsDir = filepath.Join(rCfg.DataDir, "bots")
+
+	rInst, err := runner.New(rCfg)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	defer rInst.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = rInst.Run(ctx) }()
+
+	var nodeID string
+	for i := 0; i < 40; i++ {
+		_, raw = doJSON(t, "GET", hubTS.URL+"/v1/nodes", token, nil)
+		var nResp struct {
+			Nodes []protocol.Node `json:"nodes"`
+		}
+		_ = json.Unmarshal(raw, &nResp)
+		if len(nResp.Nodes) == 1 && nResp.Nodes[0].Online && len(nResp.Nodes[0].Bots) > 0 {
+			nodeID = nResp.Nodes[0].ID
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if nodeID == "" {
+		t.Fatal("failover runner did not come online")
+	}
+
+	// 4. Create 1v1 Agent DM room with atomic binding
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/rooms", token, map[string]any{
+		"kind": "agent",
+		"name": "NAS 助手直聊",
+		"binding": map[string]any{
+			"node_id": nodeID,
+			"bot_id":  "project-helper",
+		},
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("create agent dm failed: %d %s", resp.StatusCode, raw)
+	}
+	var agentRoom protocol.Room
+	_ = json.Unmarshal(raw, &agentRoom)
+	if agentRoom.Kind != protocol.RoomKindAgent || len(agentRoom.Bindings) != 1 {
+		t.Fatalf("expected agent room with 1 binding, got kind=%s bindings=%d", agentRoom.Kind, len(agentRoom.Bindings))
+	}
+
+	// 5. Verify Node can query its own bindings and proactively push a message + file attachment
+	resp, raw = doJSON(t, "GET", hubTS.URL+"/v1/bot/bindings", rCfg.NodeToken, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), agentRoom.ID) {
+		t.Fatalf("bot list bindings failed: %d %s", resp.StatusCode, raw)
+	}
+
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	fw, _ := mw.CreateFormFile("file", "report.log")
+	_, _ = fw.Write([]byte("build succeeded in 1.2s"))
+	_ = mw.Close()
+	upReq, _ := http.NewRequest("POST", hubTS.URL+"/v1/rooms/"+agentRoom.ID+"/attachments", &mpBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.Header.Set("X-Node-Token", rCfg.NodeToken)
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil || upResp.StatusCode != 201 {
+		t.Fatalf("bot file upload failed: err=%v resp=%v", err, upResp)
+	}
+	var fileAtt protocol.Attachment
+	_ = json.NewDecoder(upResp.Body).Decode(&fileAtt)
+	_ = upResp.Body.Close()
+
+	resp, raw = doJSON(t, "POST", hubTS.URL+"/v1/bot/messages", rCfg.NodeToken, map[string]any{
+		"room_id":        agentRoom.ID,
+		"text":           "书房 Windows 已唤醒上线，附带构建日志",
+		"attachment_ids": []string{fileAtt.ID},
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("proactive bot message failed: %d %s", resp.StatusCode, raw)
+	}
+	var botMsg protocol.Message
+	_ = json.Unmarshal(raw, &botMsg)
+	if botMsg.SenderType != protocol.SenderBot || len(botMsg.Attachments) != 1 || botMsg.Attachments[0].Kind != "file" {
+		t.Fatalf("unexpected proactive message: %+v", botMsg)
+	}
+
+	// Verify native Web Push was delivered asynchronously to mock push service
+	for i := 0; i < 30; i++ {
+		if pushHits.Load() > 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if pushHits.Load() == 0 {
+		t.Fatal("expected native Web Push notification to be delivered for proactive bot message")
 	}
 }

@@ -6,27 +6,53 @@ import type { BotBinding, NodeDevice, Room, Task, User } from '../types';
 export const NewRoomModal: React.FC<{
   open: boolean;
   users: User[];
+  nodes: NodeDevice[];
   me: User;
   onClose: () => void;
   onCreated: (room: Room) => void;
-}> = ({ open, users, me, onClose, onCreated }) => {
-  const [kind, setKind] = useState<'group' | 'dm'>('group');
+}> = ({ open, users, nodes, me, onClose, onCreated }) => {
+  const [kind, setKind] = useState<'agent' | 'group' | 'dm'>('agent');
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
+  const [nodeId, setNodeId] = useState('');
+  const [botId, setBotId] = useState('');
+  const [workspaceId, setWorkspaceId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (open && nodes.length > 0 && !nodeId) {
+      setNodeId(nodes[0].id);
+      if (nodes[0].bots.length > 0) setBotId(nodes[0].bots[0].id);
+      if (nodes[0].workspaces.length > 0) setWorkspaceId(nodes[0].workspaces[0].id);
+    }
+  }, [open, nodes]);
 
   if (!open) return null;
 
   const others = users.filter((u) => u.id !== me.id);
+  const currentNode = nodes.find((n) => n.id === nodeId);
+  const currentBot = currentNode?.bots.find((b) => b.id === botId);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setBusy(true);
     try {
-      const room = await api.createRoom(kind, name, desc, selected);
+      let room: Room;
+      if (kind === 'agent') {
+        const finalName =
+          name.trim() || [currentBot?.name || botId, currentNode?.name].filter(Boolean).join(' · ') || 'Agent 直聊';
+        room = await api.createRoom('agent', finalName, desc || '1v1 Agent 直聊（直接发消息即可对话，无需 @）', [], {
+          node_id: nodeId,
+          bot_id: botId,
+          workspace_id: workspaceId,
+          access_policy: 'owner_only',
+        });
+      } else {
+        room = await api.createRoom(kind, name, desc, selected);
+      }
       setName('');
       setDesc('');
       setSelected([]);
@@ -49,16 +75,84 @@ export const NewRoomModal: React.FC<{
           </button>
         </div>
 
-        <div className="segmented" style={{ margin: '0 0 14px', gridTemplateColumns: '1fr 1fr' }}>
-          <button className={kind === 'group' ? 'active' : ''} onClick={() => setKind('group')}>
+        <div className="segmented" style={{ margin: '0 0 14px', gridTemplateColumns: '1fr 1fr 1fr' }}>
+          <button type="button" className={kind === 'agent' ? 'active' : ''} onClick={() => setKind('agent')}>
+            Agent 直聊
+          </button>
+          <button type="button" className={kind === 'group' ? 'active' : ''} onClick={() => setKind('group')}>
             项目群聊
           </button>
-          <button className={kind === 'dm' ? 'active' : ''} onClick={() => setKind('dm')}>
-            私聊
+          <button type="button" className={kind === 'dm' ? 'active' : ''} onClick={() => setKind('dm')}>
+            成员私聊
           </button>
         </div>
 
         <form onSubmit={submit}>
+          {kind === 'agent' && (
+            <>
+              {nodes.length === 0 ? (
+                <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 12 }}>
+                  还没有已配对的执行设备。先去「设备」页配对一台 Windows / Mac / NAS Runner，即可开启 1v1 Agent 直聊。
+                </div>
+              ) : (
+                <>
+                  <div className="field">
+                    <label>选择执行设备</label>
+                    <select
+                      className="select"
+                      value={nodeId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setNodeId(id);
+                        const n = nodes.find((x) => x.id === id);
+                        setBotId(n?.bots[0]?.id || '');
+                        setWorkspaceId(n?.workspaces[0]?.id || '');
+                      }}
+                    >
+                      {nodes.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name} ({n.online ? '在线' : '离线'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>选择直聊 Agent</label>
+                    <select className="select" value={botId} onChange={(e) => setBotId(e.target.value)}>
+                      {(currentNode?.bots || []).map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} ({b.status_note || (b.available ? '就绪' : '未就绪')})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {(currentNode?.workspaces?.length || 0) > 0 && (
+                    <div className="field">
+                      <label>默认工作区（可选）</label>
+                      <select className="select" value={workspaceId} onChange={(e) => setWorkspaceId(e.target.value)}>
+                        <option value="">不绑定工作区</option>
+                        {currentNode!.workspaces.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.label} ({w.id})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className="field">
+                    <label>会话备注名（留空自动生成）</label>
+                    <input
+                      className="input"
+                      placeholder={[currentBot?.name || 'Agent', currentNode?.name].filter(Boolean).join(' · ')}
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                    />
+                  </div>
+                </>
+              )}
+            </>
+          )}
+
           {kind === 'group' && (
             <>
               <div className="field">
@@ -83,33 +177,35 @@ export const NewRoomModal: React.FC<{
             </>
           )}
 
-          <div className="field">
-            <label>{kind === 'dm' ? '选择私聊对象' : '邀请成员（可选）'}</label>
-            {others.length === 0 ? (
-              <div style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
-                当前实例只有你一位成员。可在「管理」页生成邀请码邀请他人加入。
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {others.map((u) => {
-                  const active = selected.includes(u.id);
-                  return (
-                    <button
-                      type="button"
-                      key={u.id}
-                      className={active ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
-                      onClick={() => {
-                        if (kind === 'dm') setSelected([u.id]);
-                        else setSelected((prev) => (active ? prev.filter((id) => id !== u.id) : [...prev, u.id]));
-                      }}
-                    >
-                      {u.display_name} (@{u.username})
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          {kind !== 'agent' && (
+            <div className="field">
+              <label>{kind === 'dm' ? '选择私聊对象' : '邀请成员（可选）'}</label>
+              {others.length === 0 ? (
+                <div style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+                  当前实例只有你一位成员。可在「管理」页生成邀请码邀请他人加入。
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {others.map((u) => {
+                    const active = selected.includes(u.id);
+                    return (
+                      <button
+                        type="button"
+                        key={u.id}
+                        className={active ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+                        onClick={() => {
+                          if (kind === 'dm') setSelected([u.id]);
+                          else setSelected((prev) => (active ? prev.filter((id) => id !== u.id) : [...prev, u.id]));
+                        }}
+                      >
+                        {u.display_name} (@{u.username})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {error && <div style={{ color: 'var(--red)', fontSize: 12.5, marginBottom: 10 }}>{error}</div>}
 
@@ -117,7 +213,15 @@ export const NewRoomModal: React.FC<{
             <button type="button" className="btn btn-secondary" onClick={onClose}>
               取消
             </button>
-            <button type="submit" className="btn btn-primary" disabled={busy || (kind === 'dm' && selected.length !== 1)}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={
+                busy ||
+                (kind === 'dm' && selected.length !== 1) ||
+                (kind === 'agent' && (!nodeId || !botId))
+              }
+            >
               {busy ? '创建中…' : '创建'}
             </button>
           </div>

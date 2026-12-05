@@ -29,6 +29,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ nodes, user, onRefresh
   const pairCmd = pairing
     ? `baton-runner pair --hub "${hubHint}" --code ${pairing.code} --name "书房 Windows" --workspace "im=个人IM:E:\\Coding\\IM"`
     : '';
+  const multiHubHint = pairing
+    ? `baton-runner set-hubs --hub "${hubHint}" --hub "https://你的云端域名"`
+    : '';
 
   const copyCmd = () => {
     if (!pairCmd) return;
@@ -76,6 +79,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ nodes, user, onRefresh
             </div>
             <div className="code-block" style={{ marginBottom: 10 }}>
               {pairCmd}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
+              笔记本外出漫游时，可追加云端中转自动切换：<code>{multiHubHint}</code>
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-primary btn-sm" onClick={copyCmd}>

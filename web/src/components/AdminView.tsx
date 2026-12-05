@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Globe, LogOut, Moon, Plus, Server, Smartphone, Sun, Trash2, UserPlus, Wifi } from 'lucide-react';
+import { Bell, BellOff, Cpu, Globe, LogOut, Moon, Play, Plus, Power, Server, Smartphone, Square, Sun, Trash2, UserPlus, Wifi } from 'lucide-react';
 import { api, getEndpoints, saveEndpoints } from '../api';
+import {
+  disableNativePush,
+  enableNativePush,
+  getNativePushState,
+  invokeTauri,
+  isTauriApp,
+  type PushSupportState,
+} from '../notifications';
 import type { Invite, ServerInfo, SessionInfo, User } from '../types';
 
 interface AdminViewProps {
@@ -26,6 +34,23 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [lanUrl, setLanUrl] = useState(ep.lanUrl);
   const [relayUrl, setRelayUrl] = useState(ep.relayUrl);
   const [savedMsg, setSavedMsg] = useState('');
+  const [pushState, setPushState] = useState<PushSupportState>('ready');
+  const [pushMsg, setPushMsg] = useState('');
+  const [pushBusy, setPushBusy] = useState(false);
+
+  // Tauri desktop native capabilities
+  const tauriDesktop = isTauriApp();
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [runnerStatus, setRunnerStatus] = useState<{ running: boolean; pid?: number; binary?: string; detail?: string } | null>(null);
+  const [runnerBusy, setRunnerBusy] = useState(false);
+
+  const loadDesktopState = async () => {
+    if (!tauriDesktop) return;
+    const auto = await invokeTauri<{ enabled: boolean }>('get_autostart_status');
+    if (auto) setAutostartEnabled(Boolean(auto.enabled));
+    const st = await invokeTauri<{ running: boolean; pid?: number; binary?: string; detail?: string }>('get_local_runner_status');
+    if (st) setRunnerStatus(st);
+  };
 
   const load = async () => {
     try {
@@ -35,6 +60,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
         const inv = await api.listInvites();
         setInvites(inv.invites || []);
       }
+      setPushState(await getNativePushState());
+      await loadDesktopState();
     } catch {
       // ignore
     }
@@ -79,6 +106,120 @@ export const AdminView: React.FC<AdminViewProps> = ({
           <button className="btn btn-danger" onClick={onLogout}>
             <LogOut size={14} /> 退出登录
           </button>
+        </div>
+
+        {/* Native Notifications & Desktop Capabilities */}
+        <div className="panel-card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Bell size={15} /> 原生推送通知（完全走 Baton，不经第三方）
+            </strong>
+            <span className="conn-pill">
+              <span className={`dot ${pushState === 'subscribed' || pushState === 'tauri' ? 'green' : 'amber'}`} />
+              {pushState === 'tauri'
+                ? '桌面系统通知'
+                : pushState === 'subscribed'
+                  ? 'Web Push 已订阅'
+                  : pushState === 'denied'
+                    ? '浏览器已拒绝权限'
+                    : pushState === 'insecure_context'
+                      ? '需 HTTPS 开启锁屏推送'
+                      : '未订阅'}
+            </span>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 10 }}>
+            收到 Agent 主动汇报、任务交付或工具授权请求时，直接通过系统原生弹窗提醒（iOS/Android 添加到主屏幕 PWA 并经 HTTPS 访问即可锁屏推送）。
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={pushBusy}
+              onClick={async () => {
+                setPushBusy(true);
+                setPushMsg('');
+                try {
+                  const res = await enableNativePush(navigator.userAgent.slice(0, 48));
+                  setPushMsg(res.message);
+                  setPushState(await getNativePushState());
+                } finally {
+                  setPushBusy(false);
+                }
+              }}
+            >
+              <Bell size={13} /> {pushState === 'subscribed' ? '重新校准/测试推送' : '开启原生推送通知'}
+            </button>
+            {pushState === 'subscribed' && (
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={async () => {
+                  await disableNativePush();
+                  setPushState(await getNativePushState());
+                  setPushMsg('已取消当前浏览器的 Web Push 订阅');
+                }}
+              >
+                <BellOff size={13} /> 关闭本机推送
+              </button>
+            )}
+            {pushMsg && <span style={{ fontSize: 12.5, color: 'var(--accent)' }}>{pushMsg}</span>}
+          </div>
+
+          {tauriDesktop && (
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Power size={14} /> 桌面端随系统开机自启 & 托盘驻留
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    关闭主窗口将最小化到系统托盘保持实时消息与通知在线
+                  </div>
+                </div>
+                <button
+                  className={autostartEnabled ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+                  onClick={async () => {
+                    const next = !autostartEnabled;
+                    const res = await invokeTauri<{ enabled: boolean }>('set_autostart_enabled', { enabled: next });
+                    if (res) setAutostartEnabled(Boolean(res.enabled));
+                  }}
+                >
+                  {autostartEnabled ? '已开启自启' : '开启开机自启'}
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Cpu size={14} /> 本机 baton-runner 托管
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {runnerStatus?.running
+                      ? `运行中 (PID ${runnerStatus.pid || '-'})`
+                      : runnerStatus?.detail || '未运行 · 可在桌面端一键启停，无需手动开黑框'}
+                  </div>
+                </div>
+                <button
+                  className={runnerStatus?.running ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm'}
+                  disabled={runnerBusy}
+                  onClick={async () => {
+                    setRunnerBusy(true);
+                    try {
+                      if (runnerStatus?.running) {
+                        await invokeTauri('stop_local_runner');
+                      } else {
+                        await invokeTauri('start_local_runner');
+                      }
+                      await loadDesktopState();
+                    } finally {
+                      setRunnerBusy(false);
+                    }
+                  }}
+                >
+                  {runnerStatus?.running ? <Square size={12} /> : <Play size={12} />}
+                  {runnerStatus?.running ? '停止 Runner' : '启动本机 Runner'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Appearance */}

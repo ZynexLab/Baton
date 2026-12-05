@@ -51,10 +51,14 @@ func (c *HubClient) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := c.connectOnce(ctx)
+		connected, err := c.connectOnce(ctx)
 		c.connected.Store(false)
 		if ctx.Err() != nil {
 			return
+		}
+		if connected {
+			// Reset backoff after any healthy session so transient drops heal quickly
+			backoff = 2 * time.Second
 		}
 		if err != nil {
 			log.Printf("[hub-relay] tunnel ended: %v (retrying in %s)", err, backoff)
@@ -64,7 +68,7 @@ func (c *HubClient) Run(ctx context.Context) {
 			return
 		case <-time.After(backoff):
 		}
-		if backoff < 30*time.Second {
+		if !connected && backoff < 30*time.Second {
 			backoff *= 2
 			if backoff > 30*time.Second {
 				backoff = 30 * time.Second
@@ -73,7 +77,7 @@ func (c *HubClient) Run(ctx context.Context) {
 	}
 }
 
-func (c *HubClient) connectOnce(ctx context.Context) error {
+func (c *HubClient) connectOnce(ctx context.Context) (bool, error) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+c.token)
 
@@ -82,7 +86,7 @@ func (c *HubClient) connectOnce(ctx context.Context) error {
 	}
 	ws, _, err := dialer.DialContext(ctx, c.relayURL, header)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	cfg := yamux.DefaultConfig()
@@ -91,7 +95,7 @@ func (c *HubClient) connectOnce(ctx context.Context) error {
 	sess, err := yamux.Server(newWSConn(ws), cfg)
 	if err != nil {
 		_ = ws.Close()
-		return err
+		return false, err
 	}
 
 	c.connected.Store(true)
@@ -105,5 +109,5 @@ func (c *HubClient) connectOnce(ctx context.Context) error {
 
 	err = srv.Serve(sess)
 	_ = sess.Close()
-	return err
+	return true, err
 }

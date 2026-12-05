@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ZynexLab/Baton/backend/internal/protocol"
+	"github.com/ZynexLab/Baton/backend/internal/push"
 	"github.com/ZynexLab/Baton/backend/internal/store"
 	"github.com/gorilla/websocket"
 )
@@ -36,6 +39,9 @@ type Server struct {
 
 	codexMu      sync.Mutex
 	codexPending map[string]chan protocol.CodexReadPlansResult
+
+	vapidKeys  push.VAPIDKeys
+	pushClient *http.Client
 }
 
 func NewServer(st *store.Store, cfg Config) *Server {
@@ -44,6 +50,10 @@ func NewServer(st *store.Store, cfg Config) *Server {
 	}
 	if cfg.Version == "" {
 		cfg.Version = "1.0.0"
+	}
+	vapidKeys, err := st.GetOrCreateVAPIDKeys()
+	if err != nil {
+		log.Printf("[hub] init VAPID keys failed (web push disabled): %v", err)
 	}
 	s := &Server{
 		store: st,
@@ -55,9 +65,41 @@ func NewServer(st *store.Store, cfg Config) *Server {
 		clients:      make(map[*clientConn]struct{}),
 		runners:      make(map[string]*runnerConn),
 		codexPending: make(map[string]chan protocol.CodexReadPlansResult),
+		vapidKeys:    vapidKeys,
+		pushClient:   &http.Client{Timeout: 12 * time.Second},
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) notifyRoomPush(roomID, excludeUserID string, payload push.Payload) {
+	if s.vapidKeys.PublicKey == "" || roomID == "" {
+		return
+	}
+	subs, err := s.store.ListPushSubscriptionsForRoom(roomID, excludeUserID)
+	if err != nil || len(subs) == 0 {
+		return
+	}
+	if payload.RoomID == "" {
+		payload.RoomID = roomID
+	}
+	if payload.URL == "" {
+		payload.URL = "/?room=" + roomID
+	}
+	go func() {
+		for _, rec := range subs {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			err := push.Send(ctx, s.pushClient, s.vapidKeys, push.Subscription{
+				Endpoint: rec.Endpoint,
+				P256DH:   rec.P256DH,
+				Auth:     rec.Auth,
+			}, payload)
+			cancel()
+			if errors.Is(err, push.ErrSubscriptionExpired) {
+				_ = s.store.DeletePushSubscription("", rec.Endpoint)
+			}
+		}
+	}()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +169,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/attempts/{id}/cancel", s.requireUser(s.handleCancelAttempt))
 	s.mux.HandleFunc("POST /v1/attempts/{id}/retry", s.requireUser(s.handleRetryAttempt))
 	s.mux.HandleFunc("POST /v1/permissions/{id}/decide", s.requireUser(s.handleDecidePermission))
+
+	// Native Web Push (VAPID)
+	s.mux.HandleFunc("GET /v1/push/vapid-public-key", s.handleVAPIDPublicKey)
+	s.mux.HandleFunc("POST /v1/push/subscribe", s.requireUser(s.handlePushSubscribe))
+	s.mux.HandleFunc("DELETE /v1/push/subscribe", s.requireUser(s.handlePushUnsubscribe))
+
+	// Proactive Bot Messaging (authenticated via Runner Node Token)
+	s.mux.HandleFunc("GET /v1/bot/bindings", s.handleBotListBindings)
+	s.mux.HandleFunc("POST /v1/bot/messages", s.handleBotPostMessage)
 
 	// WebSockets
 	s.mux.HandleFunc("GET /v1/ws/client", s.handleClientWS)

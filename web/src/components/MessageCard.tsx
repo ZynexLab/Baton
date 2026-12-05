@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
 import {
   CheckCircle2,
+  Download,
   FileDiff,
+  FileText,
+  GitBranch,
   MessageSquareReply,
   Play,
   Plus,
@@ -25,8 +28,16 @@ interface MessageCardProps {
   onOpenDiff: (artifactId: string, title: string) => void;
   onHandoff: (msg: Message, binding: BotBinding) => void;
   onContinueTask: (msg: Message) => void;
+  onOpenThread?: (taskId: string) => void;
   onRetryAttempt: (attemptId: string) => void;
   onDecidePermission: (permId: string, optionId: string) => Promise<void>;
+}
+
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function formatTime(iso: string) {
@@ -47,6 +58,7 @@ export const MessageCard: React.FC<MessageCardProps> = ({
   onOpenDiff,
   onHandoff,
   onContinueTask,
+  onOpenThread,
   onRetryAttempt,
   onDecidePermission,
 }) => {
@@ -55,9 +67,35 @@ export const MessageCard: React.FC<MessageCardProps> = ({
 
   const meta = msg.metadata || {};
   const imageAttachments = msg.attachments.filter((a) => a.kind === 'image');
+  const fileAttachments = msg.attachments.filter((a) => a.kind !== 'image' && a.kind !== 'diff');
   const diffAttachment =
     msg.attachments.find((a) => a.kind === 'diff') ||
     (meta.delivery_artifact_id ? { id: meta.delivery_artifact_id, name: 'changes.diff' } : null);
+
+  const renderFileAttachments = () => {
+    if (fileAttachments.length === 0) return null;
+    return (
+      <div className="file-att-list">
+        {fileAttachments.map((att) => (
+          <a
+            key={att.id}
+            className="file-att-card"
+            href={api.attachmentUrl(att.id, true)}
+            download={att.name}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <FileText size={18} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="file-att-name">{att.name}</div>
+              <div className="file-att-meta">{formatFileSize(att.size)}</div>
+            </div>
+            <Download size={14} style={{ flexShrink: 0, opacity: 0.7 }} />
+          </a>
+        ))}
+      </div>
+    );
+  };
 
   const execBindings = bindings.filter((b) => b.bot_kind === 'dsh' || b.bot_kind === 'antigravity' || b.bot_kind === 'script');
   const deviceLabel = [meta.node_name, meta.workspace_label].filter(Boolean).join(' · ');
@@ -203,6 +241,7 @@ export const MessageCard: React.FC<MessageCardProps> = ({
                 ))}
               </div>
             )}
+            {renderFileAttachments()}
           </div>
           <div className="rich-card-footer">
             {msg.kind === 'plan' &&
@@ -217,6 +256,11 @@ export const MessageCard: React.FC<MessageCardProps> = ({
                 onClick={() => onOpenDiff(diffAttachment.id, `${msg.sender_name} 的改动 Diff`)}
               >
                 <FileDiff size={13} /> 查看改动 Diff
+              </button>
+            )}
+            {msg.task_id && onOpenThread && (
+              <button className="btn btn-secondary btn-sm" onClick={() => onOpenThread(msg.task_id!)}>
+                <GitBranch size={13} /> 任务线程
               </button>
             )}
             {msg.task_id && (
@@ -255,6 +299,11 @@ export const MessageCard: React.FC<MessageCardProps> = ({
             </span>
           </div>
         )}
+        {meta.proactive && (
+          <div style={{ fontSize: 11, marginBottom: 4, color: 'var(--accent)', fontWeight: 600 }}>
+            ● Agent 主动汇报{meta.node_name ? ` · ${meta.node_name}` : ''}
+          </div>
+        )}
         {msg.text && <Markdown text={msg.text} />}
         {imageAttachments.length > 0 && (
           <div className="img-grid">
@@ -269,6 +318,7 @@ export const MessageCard: React.FC<MessageCardProps> = ({
             ))}
           </div>
         )}
+        {renderFileAttachments()}
       </div>
     );
   };

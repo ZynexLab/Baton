@@ -2,24 +2,31 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Bot,
+  ChevronDown,
+  ChevronRight,
   Cpu,
+  FileText,
   Image as ImageIcon,
   Link2,
   Menu,
   MessageSquare,
+  Paperclip,
   Plus,
   Search,
   SendHorizontal,
   Settings,
   Smile,
+  Square,
   X,
 } from 'lucide-react';
 import {
   api,
   getDraft,
+  getOutbox,
   getStoredTheme,
   getStoredToken,
   saveDraft,
+  saveOutbox,
   saveTheme,
   setStoredToken,
 } from './api';
@@ -29,11 +36,14 @@ import { DevicesView } from './components/DevicesView';
 import { DiffDrawer } from './components/DiffDrawer';
 import { MessageCard } from './components/MessageCard';
 import { BindBotModal, CodexImportModal, ImageLightbox, NewRoomModal, TasksDrawer } from './components/Modals';
+import { ThreadDrawer } from './components/ThreadDrawer';
+import { showClientNotification, syncUnreadBadge } from './notifications';
 import type {
   BotBinding,
   EmojiEntry,
   Message,
   NodeDevice,
+  OfflineOutboxItem,
   Room,
   ServerInfo,
   User,
@@ -51,6 +61,7 @@ interface PendingUpload {
   id: string;
   file: File;
   preview: string;
+  isImage: boolean;
 }
 
 function makeUUID(): string {
@@ -79,6 +90,9 @@ export const App: React.FC = () => {
   const [activeRoomId, setActiveRoomId] = useState<string>('');
   const [messagesByRoom, setMessagesByRoom] = useState<Record<string, Message[]>>({});
   const [activeAttempts, setActiveAttempts] = useState<Record<string, any>>({});
+  const [attemptStepsById, setAttemptStepsById] = useState<Record<string, string[]>>({});
+  const [expandedAttempts, setExpandedAttempts] = useState<Record<string, boolean>>({});
+  const [outbox, setOutbox] = useState<OfflineOutboxItem[]>(getOutbox);
 
   // Composer state
   const [draft, setDraft] = useState('');
@@ -94,13 +108,17 @@ export const App: React.FC = () => {
   const [bindBotOpen, setBindBotOpen] = useState(false);
   const [codexOpen, setCodexOpen] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(false);
+  const [threadTaskId, setThreadTaskId] = useState<string | null>(null);
   const [diffViewer, setDiffViewer] = useState<{ id: string; title: string } | null>(null);
   const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
 
   const lastSeqRef = useRef<number>(0);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const anyFileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const roomsRef = useRef<Room[]>([]);
+  roomsRef.current = rooms;
 
   // Apply theme
   useEffect(() => {
@@ -172,6 +190,60 @@ export const App: React.FC = () => {
     initConnection();
   }, [initConnection]);
 
+  // Listen to Service Worker notification clicks & initial ?room= deep link
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const initialRoom = params.get('room');
+    if (initialRoom) {
+      setActiveRoomId(initialRoom);
+      setTab('chats');
+    }
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'baton:focus-room' && event.data.roomId) {
+        setActiveRoomId(event.data.roomId);
+        setTab('chats');
+      }
+    };
+    navigator.serviceWorker?.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker?.removeEventListener('message', onSwMessage);
+  }, []);
+
+  // Sync unread badge across browser title, PWA app badge, and Tauri desktop tray
+  useEffect(() => {
+    const total = rooms.reduce((sum, r) => sum + (r.unread_count || 0), 0);
+    syncUnreadBadge(total);
+  }, [rooms]);
+
+  // Flush queued offline messages when WS reconnects
+  const flushOutbox = useCallback(async () => {
+    const queued = getOutbox();
+    if (queued.length === 0) return;
+    const remaining: OfflineOutboxItem[] = [];
+    for (const item of queued) {
+      try {
+        if (item.binding_id) {
+          await api.createTask(item.room_id, {
+            request_id: item.id,
+            binding_id: item.binding_id,
+            source_message_id: item.source_message_id,
+            continue_task_id: item.continue_task_id,
+            instruction: item.text,
+            workflow_id: item.workflow_id || 'single',
+          });
+        } else {
+          await api.postMessage(item.room_id, {
+            client_msg_id: item.id,
+            text: item.text,
+          });
+        }
+      } catch {
+        remaining.push(item);
+      }
+    }
+    saveOutbox(remaining);
+    setOutbox(remaining);
+  }, []);
+
   // Load messages when active room changes
   const activeRoom = useMemo(() => rooms.find((r) => r.id === activeRoomId) || null, [rooms, activeRoomId]);
 
@@ -224,12 +296,27 @@ export const App: React.FC = () => {
               }
               return {
                 ...r,
-                last_preview: msg.text.slice(0, 64),
+                last_preview: msg.text.slice(0, 64) || (msg.attachments.length ? `[${msg.attachments.length} 个附件]` : ''),
                 last_message_at: msg.created_at,
                 unread_count: isViewing || msg.sender_id === user?.id ? 0 : r.unread_count + 1,
               };
             }),
           );
+          // Fire native OS/desktop notification if window is unfocused or user is viewing another room
+          const isFromMe = msg.sender_type === 'user' && msg.sender_id === user?.id;
+          const isVisibleHere = !document.hidden && msg.room_id === activeRoomId && tab === 'chats';
+          if (!isFromMe && !isVisibleHere) {
+            const roomName = roomsRef.current.find((r) => r.id === msg.room_id)?.name || 'Baton';
+            const title =
+              msg.kind === 'permission'
+                ? `需要工具授权 · ${roomName}`
+                : `${msg.sender_name} · ${roomName}`;
+            const body = msg.text || (msg.attachments.length ? `发来 ${msg.attachments.length} 个附件` : '新消息');
+            showClientNotification(title, body.slice(0, 120), () => {
+              setActiveRoomId(msg.room_id);
+              setTab('chats');
+            }).catch(() => {});
+          }
           break;
         }
         case 'reaction.updated': {
@@ -293,6 +380,18 @@ export const App: React.FC = () => {
               }
               return next;
             });
+            setAttemptStepsById((prev) => {
+              if (['completed', 'failed', 'cancelled', 'interrupted'].includes(p.state)) {
+                const next = { ...prev };
+                delete next[p.attempt_id];
+                return next;
+              }
+              const line = [p.summary, p.chunk].filter(Boolean).join(' ').trim();
+              if (!line) return prev;
+              const existing = prev[p.attempt_id] || [];
+              if (existing[existing.length - 1] === line) return prev;
+              return { ...prev, [p.attempt_id]: [...existing.slice(-24), line] };
+            });
           }
           break;
         }
@@ -318,6 +417,7 @@ export const App: React.FC = () => {
       ws = new WebSocket(api.wsUrl());
       ws.onopen = async () => {
         setWsConnected(true);
+        flushOutbox().catch(() => {});
         // Catch up any missed events since lastSeqRef
         if (lastSeqRef.current > 0) {
           try {
@@ -358,7 +458,7 @@ export const App: React.FC = () => {
       clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [user, handleEvent]);
+  }, [user, handleEvent, flushOutbox]);
 
   const handleAuthenticated = async (u: User, token: string) => {
     setStoredToken(token);
@@ -383,17 +483,21 @@ export const App: React.FC = () => {
     setMessagesByRoom({});
   };
 
-  // File / Paste / Drop image preparation
-  const addImageFiles = (files: FileList | File[]) => {
-    const incoming = Array.from(files).filter((f) => f.type.startsWith('image/'));
+  // File / Paste / Drop preparation (supports both images and generic files up to 8 attachments)
+  const addUploadFiles = (files: FileList | File[]) => {
+    const incoming = Array.from(files);
     if (!incoming.length) return;
     setUploads((prev) => {
-      const roomLeft = 4 - prev.length;
-      const toAdd = incoming.slice(0, roomLeft).map((file) => ({
-        id: makeUUID(),
-        file,
-        preview: URL.createObjectURL(file),
-      }));
+      const roomLeft = 8 - prev.length;
+      const toAdd = incoming.slice(0, roomLeft).map((file) => {
+        const isImage = file.type.startsWith('image/');
+        return {
+          id: makeUUID(),
+          file,
+          isImage,
+          preview: isImage ? URL.createObjectURL(file) : '',
+        };
+      });
       return [...prev, ...toAdd];
     });
   };
@@ -440,37 +544,62 @@ export const App: React.FC = () => {
     if (!text && uploads.length === 0 && !target?.sourceMessage) return;
 
     setSending(true);
+    // Determine target binding before sending (supports Agent 1v1 Direct Chat without @)
+    let dispatchTarget = target;
+    let finalInstruction = text;
+    if (!dispatchTarget && text.startsWith('@')) {
+      for (const b of activeRoom.bindings) {
+        if (
+          text.toLowerCase().startsWith('@' + b.bot_name.toLowerCase()) ||
+          text.toLowerCase().startsWith('@' + b.bot_id.toLowerCase())
+        ) {
+          dispatchTarget = { binding: b, autoReview: Boolean(b.auto_review_binding_id) };
+          finalInstruction = text.replace(/^@\S+\s*/, '').trim();
+          break;
+        }
+      }
+    }
+    if (!dispatchTarget && (text.startsWith('/回图') || text.startsWith('/quote'))) {
+      const matchBot = activeRoom.bindings.find((b) =>
+        text.startsWith('/回图') ? b.bot_id === 'project-helper' : b.bot_id === 'longbridge',
+      );
+      if (matchBot) {
+        dispatchTarget = { binding: matchBot };
+      }
+    }
+    if (!dispatchTarget && activeRoom.kind === 'agent' && activeRoom.bindings.length > 0) {
+      const primary = activeRoom.bindings[0];
+      dispatchTarget = { binding: primary, autoReview: Boolean(primary.auto_review_binding_id) };
+    }
+
+    // If disconnected and no binary uploads pending, queue into offline outbox!
+    if (!wsConnected && uploads.length === 0) {
+      const queuedItem: OfflineOutboxItem = {
+        id: makeUUID(),
+        room_id: activeRoom.id,
+        text: dispatchTarget ? finalInstruction : text,
+        binding_id: dispatchTarget?.binding.id,
+        source_message_id: dispatchTarget?.sourceMessage?.id,
+        continue_task_id: dispatchTarget?.continueTaskId,
+        workflow_id: dispatchTarget?.autoReview ? 'implement-and-review' : 'single',
+        created_at: new Date().toISOString(),
+      };
+      const next = [...getOutbox(), queuedItem];
+      saveOutbox(next);
+      setOutbox(next);
+      setDraft('');
+      saveDraft(activeRoom.id, '');
+      setTarget(null);
+      setSending(false);
+      return;
+    }
+
     try {
-      // Upload images first
+      // Upload images & generic files first
       const attachmentIds: string[] = [];
       for (const up of uploads) {
-        const att = await api.uploadAttachment(activeRoom.id, up.file, 'image');
+        const att = await api.uploadAttachment(activeRoom.id, up.file, 'auto');
         attachmentIds.push(att.id);
-      }
-
-      // Check if user typed explicit "@BotName ..." without picking from dropdown
-      let dispatchTarget = target;
-      let finalInstruction = text;
-      if (!dispatchTarget && text.startsWith('@')) {
-        for (const b of activeRoom.bindings) {
-          if (
-            text.toLowerCase().startsWith('@' + b.bot_name.toLowerCase()) ||
-            text.toLowerCase().startsWith('@' + b.bot_id.toLowerCase())
-          ) {
-            dispatchTarget = { binding: b, autoReview: Boolean(b.auto_review_binding_id) };
-            finalInstruction = text.replace(/^@\S+\s*/, '').trim();
-            break;
-          }
-        }
-      }
-      // Also route `/回图` or `/quote` automatically if matching bot is bound
-      if (!dispatchTarget && (text.startsWith('/回图') || text.startsWith('/quote'))) {
-        const matchBot = activeRoom.bindings.find((b) =>
-          text.startsWith('/回图') ? b.bot_id === 'project-helper' : b.bot_id === 'longbridge',
-        );
-        if (matchBot) {
-          dispatchTarget = { binding: matchBot };
-        }
       }
 
       if (dispatchTarget) {
@@ -496,7 +625,26 @@ export const App: React.FC = () => {
       setUploads([]);
       setTarget(null);
     } catch (err: any) {
-      alert(err.message || '发送失败');
+      if (uploads.length === 0 && (err?.message?.includes('Failed to fetch') || err?.message?.includes('NetworkError'))) {
+        const queuedItem: OfflineOutboxItem = {
+          id: makeUUID(),
+          room_id: activeRoom.id,
+          text: dispatchTarget ? finalInstruction : text,
+          binding_id: dispatchTarget?.binding.id,
+          source_message_id: dispatchTarget?.sourceMessage?.id,
+          continue_task_id: dispatchTarget?.continueTaskId,
+          workflow_id: dispatchTarget?.autoReview ? 'implement-and-review' : 'single',
+          created_at: new Date().toISOString(),
+        };
+        const next = [...getOutbox(), queuedItem];
+        saveOutbox(next);
+        setOutbox(next);
+        setDraft('');
+        saveDraft(activeRoom.id, '');
+        setTarget(null);
+      } else {
+        alert(err.message || '发送失败');
+      }
     } finally {
       setSending(false);
     }
@@ -571,10 +719,14 @@ export const App: React.FC = () => {
                 className={`avatar ${r.kind === 'dm' ? 'round' : ''}`}
                 style={{
                   background:
-                    r.kind === 'group' ? 'linear-gradient(135deg, #007AFF, #5856D6)' : '#34C759',
+                    r.kind === 'agent'
+                      ? 'linear-gradient(135deg, #5856D6, #AF52DE)'
+                      : r.kind === 'group'
+                        ? 'linear-gradient(135deg, #007AFF, #5856D6)'
+                        : '#34C759',
                 }}
               >
-                {r.name.slice(0, 1).toUpperCase()}
+                {r.kind === 'agent' ? <Bot size={16} /> : r.name.slice(0, 1).toUpperCase()}
               </div>
               <div className="room-meta">
                 <div className="room-title-row">
@@ -628,9 +780,34 @@ export const App: React.FC = () => {
                   <Menu size={18} />
                 </button>
                 <div className="stage-title-wrap">
-                  <div className="stage-title">{activeRoom.name}</div>
+                  <div className="stage-title">
+                    {activeRoom.name}
+                    {activeRoom.kind === 'agent' && (
+                      <span
+                        style={{
+                          marginLeft: 8,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          padding: '2px 7px',
+                          borderRadius: 99,
+                          background: 'var(--purple-soft)',
+                          color: 'var(--purple)',
+                          verticalAlign: 'middle',
+                        }}
+                      >
+                        Agent 直聊
+                      </span>
+                    )}
+                  </div>
                   <div className="stage-sub">
-                    <span>{activeRoom.members.length} 位成员</span>
+                    {activeRoom.kind === 'agent' && activeRoom.bindings[0] ? (
+                      <span>
+                        直连 {activeRoom.bindings[0].bot_name} · {activeRoom.bindings[0].node_name}
+                        {activeRoom.bindings[0].workspace_label ? ` · ${activeRoom.bindings[0].workspace_label}` : ''}
+                      </span>
+                    ) : (
+                      <span>{activeRoom.members.length} 位成员</span>
+                    )}
                     {activeRoom.description && <span>· {activeRoom.description}</span>}
                   </div>
                 </div>
@@ -678,7 +855,7 @@ export const App: React.FC = () => {
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
                 e.preventDefault();
-                if (e.dataTransfer.files?.length) addImageFiles(e.dataTransfer.files);
+                if (e.dataTransfer.files?.length) addUploadFiles(e.dataTransfer.files);
               }}
             >
               {activeMessages.length === 0 && (
@@ -718,6 +895,7 @@ export const App: React.FC = () => {
                       textareaRef.current?.focus();
                     }
                   }}
+                  onOpenThread={(taskId) => setThreadTaskId(taskId)}
                   onRetryAttempt={(attemptId) => api.retryAttempt(attemptId)}
                   onDecidePermission={async (permId, optionId) => {
                     await api.decidePermission(permId, optionId);
@@ -725,28 +903,60 @@ export const App: React.FC = () => {
                 />
               ))}
 
-              {roomRunningAttempts.map((a) => (
-                <div
-                  key={a.attempt_id}
-                  style={{
-                    alignSelf: 'flex-start',
-                    padding: '8px 12px',
-                    borderRadius: 12,
-                    background: 'var(--accent-soft)',
-                    color: 'var(--accent)',
-                    fontSize: 12.5,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                  }}
-                >
-                  <span className="dot green" />
+              {roomRunningAttempts.map((a) => {
+                const steps = attemptStepsById[a.attempt_id] || [];
+                const expanded = Boolean(expandedAttempts[a.attempt_id]);
+                return (
+                  <div key={a.attempt_id} className="live-attempt-card">
+                    <div className="live-attempt-header">
+                      <button
+                        className="live-attempt-toggle"
+                        onClick={() =>
+                          setExpandedAttempts((prev) => ({ ...prev, [a.attempt_id]: !prev[a.attempt_id] }))
+                        }
+                      >
+                        {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        <span className="dot green" />
+                        <strong>{a.bot_name}</strong>
+                        <span style={{ opacity: 0.78 }}>({a.node_name})</span>
+                        <span>：</span>
+                        <span className="live-attempt-summary">
+                          {a.summary || (a.state === 'queued' ? '排队等待设备接单…' : '正在执行中…')}
+                        </span>
+                        {steps.length > 0 && <span className="live-step-count">{steps.length} 步</span>}
+                      </button>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        style={{ color: 'var(--red)', padding: '2px 7px' }}
+                        title="取消执行"
+                        onClick={() => api.cancelAttempt(a.attempt_id).catch(() => {})}
+                      >
+                        <Square size={11} /> 停止
+                      </button>
+                    </div>
+                    {expanded && steps.length > 0 && (
+                      <div className="live-attempt-steps">
+                        {steps.map((st, idx) => (
+                          <div key={idx} className="live-attempt-step-line">
+                            • {st}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {outbox.filter((o) => o.room_id === activeRoom.id).length > 0 && (
+                <div className="outbox-bar">
                   <span>
-                    <strong>{a.bot_name}</strong> ({a.node_name})：
-                    {a.summary || (a.state === 'queued' ? '排队等待设备接单…' : '正在执行中…')}
+                    有 {outbox.filter((o) => o.room_id === activeRoom.id).length} 条待发送消息已暂存本地，连接恢复后将自动补发
                   </span>
+                  <button className="btn btn-secondary btn-sm" onClick={() => flushOutbox()}>
+                    立即重试
+                  </button>
                 </div>
-              ))}
+              )}
               <div ref={messagesEndRef} />
             </div>
 
@@ -815,17 +1025,31 @@ export const App: React.FC = () => {
               <div className="composer-box">
                 {uploads.length > 0 && (
                   <div className="composer-thumbs">
-                    {uploads.map((u) => (
-                      <div key={u.id} className="thumb-item">
-                        <img src={u.preview} alt={u.file.name} />
-                        <button
-                          className="thumb-remove"
-                          onClick={() => setUploads((prev) => prev.filter((x) => x.id !== u.id))}
-                        >
-                          <X size={11} />
-                        </button>
-                      </div>
-                    ))}
+                    {uploads.map((u) =>
+                      u.isImage ? (
+                        <div key={u.id} className="thumb-item">
+                          <img src={u.preview} alt={u.file.name} />
+                          <button
+                            className="thumb-remove"
+                            onClick={() => setUploads((prev) => prev.filter((x) => x.id !== u.id))}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div key={u.id} className="file-pill">
+                          <FileText size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                          <span className="file-pill-name">{u.file.name}</span>
+                          <button
+                            className="icon-btn"
+                            style={{ width: 20, height: 20 }}
+                            onClick={() => setUploads((prev) => prev.filter((x) => x.id !== u.id))}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      ),
+                    )}
                   </div>
                 )}
 
@@ -835,13 +1059,15 @@ export const App: React.FC = () => {
                   placeholder={
                     target
                       ? `给 ${target.binding.bot_name} 补充指令（回车发送，Shift+回车换行）…`
-                      : '发消息、输入 @ 选择设备机器人，或直接粘贴截图…'
+                      : activeRoom.kind === 'agent' && activeRoom.bindings[0]
+                        ? `直接跟 ${activeRoom.bindings[0].bot_name} 对话（无需 @，回车发送，支持粘贴截图或拖入文件）…`
+                        : '发消息、输入 @ 选择设备机器人，或粘贴截图 / 拖入文件…'
                   }
                   value={draft}
                   onChange={(e) => handleDraftChange(e.target.value)}
                   onPaste={(e) => {
                     if (e.clipboardData.files?.length) {
-                      addImageFiles(e.clipboardData.files);
+                      addUploadFiles(e.clipboardData.files);
                     }
                   }}
                   onKeyDown={(e) => {
@@ -882,12 +1108,25 @@ export const App: React.FC = () => {
                       multiple
                       hidden
                       onChange={(e) => {
-                        if (e.target.files) addImageFiles(e.target.files);
+                        if (e.target.files) addUploadFiles(e.target.files);
                         e.target.value = '';
                       }}
                     />
-                    <button className="icon-btn" title="添加图片（最多 4 张）" onClick={() => fileInputRef.current?.click()}>
+                    <input
+                      ref={anyFileInputRef}
+                      type="file"
+                      multiple
+                      hidden
+                      onChange={(e) => {
+                        if (e.target.files) addUploadFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button className="icon-btn" title="添加图片" onClick={() => fileInputRef.current?.click()}>
                       <ImageIcon size={17} />
+                    </button>
+                    <button className="icon-btn" title="添加文件附件（最大 50 MiB）" onClick={() => anyFileInputRef.current?.click()}>
+                      <Paperclip size={17} />
                     </button>
                     <button
                       className="icon-btn"
@@ -934,6 +1173,7 @@ export const App: React.FC = () => {
       <NewRoomModal
         open={newRoomOpen}
         users={users}
+        nodes={nodes}
         me={user}
         onClose={() => setNewRoomOpen(false)}
         onCreated={(room) => {
@@ -964,6 +1204,23 @@ export const App: React.FC = () => {
             room={activeRoom}
             onClose={() => setTasksOpen(false)}
             onOpenDiff={(id, title) => setDiffViewer({ id, title })}
+          />
+          <ThreadDrawer
+            taskId={threadTaskId}
+            roomId={activeRoom.id}
+            messages={activeMessages}
+            bindings={activeRoom.bindings}
+            onClose={() => setThreadTaskId(null)}
+            onOpenDiff={(id, title) => setDiffViewer({ id, title })}
+            onSendFollowUp={async (binding, taskId, instruction) => {
+              await api.createTask(activeRoom.id, {
+                request_id: makeUUID(),
+                binding_id: binding.id,
+                continue_task_id: taskId,
+                instruction,
+                workflow_id: 'single',
+              });
+            }}
           />
         </>
       )}

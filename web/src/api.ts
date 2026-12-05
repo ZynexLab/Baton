@@ -6,6 +6,7 @@ import type {
   Invite,
   Message,
   NodeDevice,
+  OfflineOutboxItem,
   PermissionRequest,
   Room,
   ServerInfo,
@@ -19,6 +20,26 @@ const TOKEN_KEY = 'baton_auth_token';
 const ENDPOINT_KEY = 'baton_endpoints';
 const DRAFT_PREFIX = 'baton_draft_';
 const THEME_KEY = 'baton_theme';
+const OUTBOX_KEY = 'baton_offline_outbox';
+
+export function getOutbox(): OfflineOutboxItem[] {
+  try {
+    const raw = localStorage.getItem(OUTBOX_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveOutbox(items: OfflineOutboxItem[]) {
+  try {
+    localStorage.setItem(OUTBOX_KEY, JSON.stringify(items));
+  } catch {
+    // ignore
+  }
+}
 
 export function getStoredToken(): string {
   return localStorage.getItem(TOKEN_KEY) || '';
@@ -225,10 +246,16 @@ export class BatonAPI {
     return this.request<{ rooms: Room[] }>('/v1/rooms');
   }
 
-  createRoom(kind: 'dm' | 'group', name: string, description: string, memberIds: string[]) {
+  createRoom(
+    kind: 'dm' | 'group' | 'agent',
+    name: string,
+    description: string,
+    memberIds: string[],
+    binding?: { node_id: string; bot_id: string; workspace_id?: string; access_policy?: 'owner_only' | 'all_members' },
+  ) {
     return this.request<Room>('/v1/rooms', {
       method: 'POST',
-      body: JSON.stringify({ kind, name, description, member_ids: memberIds }),
+      body: JSON.stringify({ kind, name, description, member_ids: memberIds, binding }),
     });
   }
 
@@ -275,10 +302,18 @@ export class BatonAPI {
     });
   }
 
-  uploadAttachment(roomId: string, file: File, kind = 'image') {
+  uploadAttachment(roomId: string, file: File, kind?: string) {
     const fd = new FormData();
     fd.append('file', file);
-    fd.append('kind', kind);
+    const resolvedKind =
+      kind && kind !== 'auto'
+        ? kind
+        : file.type.startsWith('image/')
+          ? 'image'
+          : file.name.toLowerCase().endsWith('.diff')
+            ? 'diff'
+            : 'file';
+    fd.append('kind', resolvedKind);
     return this.request<Attachment>(`/v1/rooms/${roomId}/attachments`, {
       method: 'POST',
       body: fd,
@@ -368,6 +403,28 @@ export class BatonAPI {
 
   listRoomTasks(roomId: string) {
     return this.request<{ tasks: Task[] }>(`/v1/rooms/${roomId}/tasks`);
+  }
+
+  getTask(taskId: string) {
+    return this.request<Task>(`/v1/tasks/${taskId}`);
+  }
+
+  getVapidPublicKey() {
+    return this.request<{ public_key: string; enabled: boolean }>('/v1/push/vapid-public-key');
+  }
+
+  subscribePush(payload: { endpoint: string; device_name: string; keys: { p256dh: string; auth: string } }) {
+    return this.request<{ ok: boolean }>('/v1/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  unsubscribePush(endpoint: string) {
+    return this.request<{ ok: boolean }>('/v1/push/subscribe', {
+      method: 'DELETE',
+      body: JSON.stringify({ endpoint }),
+    });
   }
 
   cancelAttempt(attemptId: string) {

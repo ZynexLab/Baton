@@ -14,6 +14,7 @@ const (
 
 	RoomKindDM    = "dm"
 	RoomKindGroup = "group"
+	RoomKindAgent = "agent"
 
 	SenderUser   = "user"
 	SenderBot    = "bot"
@@ -26,6 +27,7 @@ const (
 	MsgKindPermission = "permission"
 	MsgKindQuote      = "quote"
 	MsgKindImage      = "image"
+	MsgKindFile       = "file"
 	MsgKindReceipt    = "receipt"
 	MsgKindStatus     = "status"
 

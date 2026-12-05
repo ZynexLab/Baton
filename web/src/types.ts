@@ -97,7 +97,7 @@ export interface RoomMember {
 
 export interface Room {
   id: string;
-  kind: 'dm' | 'group';
+  kind: 'dm' | 'group' | 'agent';
   name: string;
   description?: string;
   created_by: string;
@@ -161,7 +161,7 @@ export interface Message {
   sender_id: string;
   sender_name: string;
   avatar_color?: string;
-  kind: 'text' | 'plan' | 'delivery' | 'review' | 'permission' | 'quote' | 'image' | 'receipt' | 'status';
+  kind: 'text' | 'plan' | 'delivery' | 'review' | 'permission' | 'quote' | 'image' | 'file' | 'receipt' | 'status';
   text: string;
   reply_to_id?: string;
   task_id?: string;
@@ -220,4 +220,15 @@ export interface WSEvent {
 export interface EndpointConfig {
   lanUrl: string;
   relayUrl: string;
+}
+
+export interface OfflineOutboxItem {
+  id: string;
+  room_id: string;
+  text: string;
+  binding_id?: string;
+  source_message_id?: string;
+  continue_task_id?: string;
+  workflow_id?: 'single' | 'implement-and-review';
+  created_at: string;
 }

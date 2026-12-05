@@ -29,8 +29,9 @@ type Runner struct {
 	cfg   *Config
 	state *LocalState
 
-	connMu sync.Mutex
-	ws     *websocket.Conn
+	connMu       sync.Mutex
+	ws           *websocket.Conn
+	activeHubURL string
 
 	activeMu sync.Mutex
 	cancels  map[string]context.CancelFunc
@@ -162,14 +163,28 @@ func (r *Runner) buildHello() protocol.RunnerHello {
 	}
 }
 
-func (r *Runner) wsURL() string {
-	u := strings.TrimRight(r.cfg.HubURL, "/")
+func wsURLForHub(hubURL string) string {
+	u := strings.TrimRight(strings.TrimSpace(hubURL), "/")
 	if strings.HasPrefix(u, "https://") {
 		u = "wss://" + strings.TrimPrefix(u, "https://")
 	} else if strings.HasPrefix(u, "http://") {
 		u = "ws://" + strings.TrimPrefix(u, "http://")
 	}
 	return u + "/v1/ws/runner"
+}
+
+func (r *Runner) ActiveHubURL() string {
+	r.connMu.Lock()
+	u := r.activeHubURL
+	r.connMu.Unlock()
+	if u != "" {
+		return u
+	}
+	cands := r.cfg.CandidateHubURLs()
+	if len(cands) > 0 {
+		return cands[0]
+	}
+	return strings.TrimRight(r.cfg.HubURL, "/")
 }
 
 func (r *Runner) sendEnvelope(typ string, payload any) error {
@@ -199,17 +214,40 @@ func (r *Runner) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := r.connectAndServe(ctx)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		candidates := r.cfg.CandidateHubURLs()
+		if len(candidates) == 0 {
+			return errors.New("no hub_url configured")
 		}
-		log.Printf("[runner] connection closed: %v (retrying in %s)", err, backoff)
+		anyConnected := false
+		var lastErr error
+		for _, hubURL := range candidates {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			connected, err := r.connectAndServe(ctx, hubURL)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if connected {
+				anyConnected = true
+				backoff = 2 * time.Second
+				log.Printf("[runner] connection to %s closed: %v (retrying in %s)", hubURL, err, backoff)
+				break
+			}
+			lastErr = err
+			if len(candidates) > 1 {
+				log.Printf("[runner] hub %s unreachable: %v (trying next candidate)", hubURL, err)
+			}
+		}
+		if !anyConnected && lastErr != nil {
+			log.Printf("[runner] all hubs unreachable: %v (retrying in %s)", lastErr, backoff)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(backoff):
 		}
-		if backoff < 30*time.Second {
+		if !anyConnected && backoff < 30*time.Second {
 			backoff *= 2
 			if backoff > 30*time.Second {
 				backoff = 30 * time.Second
@@ -218,21 +256,24 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
-func (r *Runner) connectAndServe(ctx context.Context) error {
+func (r *Runner) connectAndServe(ctx context.Context, hubURL string) (bool, error) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+r.cfg.NodeToken)
 
-	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
-	ws, _, err := dialer.DialContext(ctx, r.wsURL(), header)
+	dialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
+	ws, _, err := dialer.DialContext(ctx, wsURLForHub(hubURL), header)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	r.connMu.Lock()
 	r.ws = ws
+	r.activeHubURL = hubURL
 	r.connMu.Unlock()
 
+	stopPing := make(chan struct{})
 	defer func() {
+		close(stopPing)
 		r.connMu.Lock()
 		if r.ws == ws {
 			r.ws = nil
@@ -241,10 +282,10 @@ func (r *Runner) connectAndServe(ctx context.Context) error {
 		_ = ws.Close()
 	}()
 
-	log.Printf("[runner] connected to hub %s as %s (%s)", r.cfg.HubURL, r.cfg.Name, r.cfg.NodeID)
+	log.Printf("[runner] connected to hub %s as %s (%s)", hubURL, r.cfg.Name, r.cfg.NodeID)
 
 	if err := r.sendEnvelope("runner.hello", r.buildHello()); err != nil {
-		return err
+		return false, err
 	}
 
 	// Flush any offline-completed results immediately upon reconnect!
@@ -254,17 +295,51 @@ func (r *Runner) connectAndServe(ctx context.Context) error {
 		}
 	}
 
+	// Self-healing read deadline & ping/pong handlers so sleep/wake or NAT drops recover within 65s
+	const readTimeout = 65 * time.Second
+	_ = ws.SetReadDeadline(time.Now().Add(readTimeout))
+	ws.SetPingHandler(func(appData string) error {
+		_ = ws.SetReadDeadline(time.Now().Add(readTimeout))
+		r.connMu.Lock()
+		defer r.connMu.Unlock()
+		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return ws.WriteMessage(websocket.PongMessage, []byte(appData))
+	})
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+
+	// Proactive runner-side keepalive ping every 25s
 	go func() {
-		<-ctx.Done()
-		_ = ws.Close()
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ctx.Done():
+				_ = ws.Close()
+				return
+			case <-ticker.C:
+				r.connMu.Lock()
+				_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				err := ws.WriteMessage(websocket.PingMessage, nil)
+				r.connMu.Unlock()
+				if err != nil {
+					_ = ws.Close()
+					return
+				}
+			}
+		}
 	}()
 
 	ws.SetReadLimit(16 * 1024 * 1024)
 	for {
 		_, data, err := ws.ReadMessage()
 		if err != nil {
-			return err
+			return true, err
 		}
+		_ = ws.SetReadDeadline(time.Now().Add(readTimeout))
 		var env protocol.RunnerEnvelope
 		if json.Unmarshal(data, &env) != nil {
 			continue
@@ -398,17 +473,20 @@ func (r *Runner) executeAttempt(parentCtx context.Context, d protocol.AttemptDis
 		wsPath = wsCfg.Path
 	}
 
-	// Download any attached images to a temp dir for local bot/agent consumption
+	// Download any attached images or files to a temp dir for local bot/agent consumption
 	tmpDir, _ := os.MkdirTemp("", "baton-run-*")
 	defer os.RemoveAll(tmpDir)
 
 	var localImages []adapters.LocalImage
 	var imagePaths []string
+	var filePaths []string
 	for _, att := range d.Attachments {
-		if att.Kind != "image" {
+		p, err := r.downloadAttachment(att.ID, filepath.Join(tmpDir, att.ID+"_"+filepath.Base(att.Name)))
+		if err != nil {
 			continue
 		}
-		if p, err := r.downloadAttachment(att.ID, filepath.Join(tmpDir, att.ID+"_"+filepath.Base(att.Name))); err == nil {
+		filePaths = append(filePaths, p)
+		if att.Kind == "image" {
 			localImages = append(localImages, adapters.LocalImage{Path: p, Mime: att.Mime, Name: att.Name})
 			imagePaths = append(imagePaths, p)
 		}
@@ -484,6 +562,7 @@ func (r *Runner) executeAttempt(parentCtx context.Context, d protocol.AttemptDis
 			Instruction: d.Instruction,
 			Workspace:   wsPath,
 			ImagePaths:  imagePaths,
+			FilePaths:   filePaths,
 		})
 		if err != nil {
 			r.finishAttempt(protocol.AttemptResult{AttemptID: d.AttemptID, Seq: seq.Add(1), State: protocol.AttemptFailed, Error: err.Error()})
@@ -492,6 +571,11 @@ func (r *Runner) executeAttempt(parentCtx context.Context, d protocol.AttemptDis
 		var uploadedIDs []string
 		for _, img := range res.Images {
 			if attID, err := r.uploadAttachment(d.RoomID, "image", img.Name, img.Mime, img.Data); err == nil {
+				uploadedIDs = append(uploadedIDs, attID)
+			}
+		}
+		for _, f := range res.Files {
+			if attID, err := r.uploadAttachment(d.RoomID, f.Kind, f.Name, f.Mime, f.Data); err == nil {
 				uploadedIDs = append(uploadedIDs, attID)
 			}
 		}
@@ -686,7 +770,7 @@ func (r *Runner) uploadAttachment(roomID, kind, name, mime string, data []byte) 
 	_, _ = fw.Write(data)
 	_ = mw.Close()
 
-	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(r.cfg.HubURL, "/")+"/v1/rooms/"+roomID+"/attachments", &body)
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(r.ActiveHubURL(), "/")+"/v1/rooms/"+roomID+"/attachments", &body)
 	if err != nil {
 		return "", err
 	}
@@ -710,7 +794,7 @@ func (r *Runner) uploadAttachment(roomID, kind, name, mime string, data []byte) 
 }
 
 func (r *Runner) downloadAttachment(attID, destPath string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(r.cfg.HubURL, "/")+"/v1/attachments/"+attID, nil)
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(r.ActiveHubURL(), "/")+"/v1/attachments/"+attID, nil)
 	if err != nil {
 		return "", err
 	}

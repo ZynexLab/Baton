@@ -41,11 +41,19 @@ type OutputImage struct {
 	Data []byte
 }
 
+type OutputFile struct {
+	Name string
+	Mime string
+	Kind string // file | image | diff | log
+	Data []byte
+}
+
 type ExecutionResult struct {
 	Kind     string
 	Text     string
 	Metadata json.RawMessage
 	Images   []OutputImage
+	Files    []OutputFile
 }
 
 type InputPayload struct {
@@ -54,6 +62,7 @@ type InputPayload struct {
 	Instruction string   `json:"instruction"`
 	Workspace   string   `json:"workspace,omitempty"`
 	ImagePaths  []string `json:"image_paths,omitempty"`
+	FilePaths   []string `json:"file_paths,omitempty"`
 }
 
 func LoadPlugins(botsDir string) []Manifest {
@@ -152,6 +161,13 @@ func RunPlugin(ctx context.Context, m Manifest, in InputPayload) (*ExecutionResu
 			Base64Data string `json:"base64"`
 			Path       string `json:"path"`
 		} `json:"images"`
+		Files []struct {
+			Name       string `json:"name"`
+			Mime       string `json:"mime"`
+			Kind       string `json:"kind"`
+			Base64Data string `json:"base64"`
+			Path       string `json:"path"`
+		} `json:"files"`
 	}
 	if err := json.Unmarshal([]byte(outStr), &resp); err != nil {
 		return &ExecutionResult{Kind: protocol.MsgKindText, Text: outStr}, nil
@@ -188,6 +204,34 @@ func RunPlugin(ctx context.Context, m Manifest, in InputPayload) (*ExecutionResu
 			mime = "image/png"
 		}
 		res.Images = append(res.Images, OutputImage{Name: name, Mime: mime, Data: data})
+	}
+	for _, f := range resp.Files {
+		var data []byte
+		var err error
+		if f.Base64Data != "" {
+			data, err = base64.StdEncoding.DecodeString(f.Base64Data)
+		} else if f.Path != "" {
+			data, err = os.ReadFile(f.Path)
+		}
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		name := f.Name
+		if name == "" && f.Path != "" {
+			name = filepath.Base(f.Path)
+		}
+		if name == "" {
+			name = "artifact.bin"
+		}
+		kind := f.Kind
+		if kind == "" {
+			kind = "file"
+		}
+		mime := f.Mime
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		res.Files = append(res.Files, OutputFile{Name: name, Mime: mime, Kind: kind, Data: data})
 	}
 	return res, nil
 }

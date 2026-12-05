@@ -39,6 +39,7 @@ func NewServer(token string) *Server {
 
 	target, _ := url.Parse("http://baton-hub.internal")
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
 	proxy.Transport = &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			sess := s.getSession()
@@ -69,6 +70,12 @@ func (s *Server) getSession() *yamux.Session {
 	return s.session
 }
 
+func (s *Server) getSessionInfo() (*yamux.Session, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.session, s.connectedAt
+}
+
 func (s *Server) setSession(sess *yamux.Session) {
 	s.mu.Lock()
 	old := s.session
@@ -82,13 +89,18 @@ func (s *Server) setSession(sess *yamux.Session) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/_relay/health" {
-		sess := s.getSession()
+		sess, connAt := s.getSessionInfo()
 		online := sess != nil && !sess.IsClosed()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"status":     "ok",
 			"hub_online": online,
-		})
+		}
+		if online && !connAt.IsZero() {
+			resp["connected_at"] = connAt.Format(time.RFC3339)
+			resp["uptime_seconds"] = int64(time.Since(connAt).Seconds())
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
 

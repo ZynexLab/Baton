@@ -1,0 +1,14 @@
+id: nas-wol
+name: NAS 远程唤醒
+description: 发送局域网 Wake-on-LAN 魔术包远程唤醒书房 Windows / 台式机，或查询主机在线状态
+triggers:
+  - /wol
+  - 唤醒
+  - 开机
+command:
+  - python3
+  - wol.py
+input_mode: json-stdin
+output_mode: json
+timeout_seconds: 30
+requires_workspace: false

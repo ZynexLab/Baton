@@ -30,16 +30,18 @@ func (s *Store) CreateRoom(createdBy, kind, name, description string, memberIDs 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if kind != protocol.RoomKindDM && kind != protocol.RoomKindGroup {
+	if kind != protocol.RoomKindDM && kind != protocol.RoomKindGroup && kind != protocol.RoomKindAgent {
 		kind = protocol.RoomKindGroup
 	}
 	name = strings.TrimSpace(name)
 	description = strings.TrimSpace(description)
 
 	memberSet := map[string]bool{createdBy: true}
-	for _, id := range memberIDs {
-		if id != "" {
-			memberSet[id] = true
+	if kind != protocol.RoomKindAgent {
+		for _, id := range memberIDs {
+			if id != "" {
+				memberSet[id] = true
+			}
 		}
 	}
 

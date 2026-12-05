@@ -1,0 +1,13 @@
+# Ultra-light NAS runtime image (~18 MB) using prebuilt static Linux binary.
+# Build locally via scripts/build-release.ps1 first, then copy backend/bin/baton-hub-linux-amd64
+ARG BASE_IMAGE=alpine:3.21
+FROM ${BASE_IMAGE}
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY backend/bin/baton-hub-linux-amd64 /usr/local/bin/baton-hub
+RUN chmod +x /usr/local/bin/baton-hub
+VOLUME ["/data"]
+ENV BATON_LISTEN=0.0.0.0:8870
+ENV BATON_DATA_DIR=/data
+EXPOSE 8870
+ENTRYPOINT ["baton-hub"]

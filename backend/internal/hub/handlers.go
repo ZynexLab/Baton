@@ -11,12 +11,14 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ZynexLab/Baton/backend/internal/protocol"
+	"github.com/ZynexLab/Baton/backend/internal/push"
 	"github.com/ZynexLab/Baton/backend/internal/store"
 	"github.com/google/uuid"
 )
@@ -213,6 +215,12 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		Name        string   `json:"name"`
 		Description string   `json:"description"`
 		MemberIDs   []string `json:"member_ids"`
+		Binding     *struct {
+			NodeID       string `json:"node_id"`
+			BotID        string `json:"bot_id"`
+			WorkspaceID  string `json:"workspace_id"`
+			AccessPolicy string `json:"access_policy"`
+		} `json:"binding"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "请求体格式错误")
@@ -222,6 +230,20 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	if body.Binding != nil && body.Binding.NodeID != "" && body.Binding.BotID != "" {
+		if _, bEv, bErr := s.store.CreateBinding(store.CreateBindingInput{
+			RoomID:       room.ID,
+			NodeID:       body.Binding.NodeID,
+			BotID:        body.Binding.BotID,
+			WorkspaceID:  body.Binding.WorkspaceID,
+			AccessPolicy: body.Binding.AccessPolicy,
+		}, s.onlineNodeMap()); bErr == nil {
+			if updated, gErr := s.store.GetRoom(room.ID, auth.User.ID, s.onlineNodeMap()); gErr == nil {
+				room = updated
+			}
+			s.broadcastEvent(bEv)
+		}
 	}
 	s.broadcastEvent(ev)
 	writeJSON(w, http.StatusCreated, room)
@@ -319,8 +341,8 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "消息正文和附件不能同时为空")
 		return
 	}
-	if len(body.AttachmentIDs) > 4 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "单条消息最多附带 4 个附件")
+	if len(body.AttachmentIDs) > 8 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "单条消息最多附带 8 个附件")
 		return
 	}
 	msg, ev, err := s.store.PostMessage(store.PostMessageInput{
@@ -340,6 +362,16 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.broadcastEvent(ev)
+	preview := text
+	if preview == "" && len(body.AttachmentIDs) > 0 {
+		preview = fmt.Sprintf("[发来 %d 个附件]", len(body.AttachmentIDs))
+	}
+	s.notifyRoomPush(roomID, auth.User.ID, push.Payload{
+		Title:  fmt.Sprintf("%s · %s", auth.User.DisplayName, s.store.GetRoomName(roomID)),
+		Body:   truncateRunes(preview, 100),
+		RoomID: roomID,
+		Tag:    "msg-" + roomID,
+	})
 	writeJSON(w, http.StatusCreated, msg)
 }
 
@@ -385,9 +417,9 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 22*1024*1024)
-	if err := r.ParseMultipartForm(22 * 1024 * 1024); err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "附件超过 20 MiB 限制")
+	r.Body = http.MaxBytesReader(w, r.Body, 52*1024*1024)
+	if err := r.ParseMultipartForm(52 * 1024 * 1024); err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "附件超过 50 MiB 限制")
 		return
 	}
 	file, header, err := r.FormFile("file")
@@ -461,7 +493,7 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", att.Mime)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	if r.URL.Query().Get("download") == "1" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", att.Name))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s", att.Name, url.PathEscape(att.Name)))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
@@ -831,4 +863,135 @@ func (s *Server) handleStaticSPA(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(data)
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "…"
+}
+
+func (s *Server) handleVAPIDPublicKey(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"public_key": s.vapidKeys.PublicKey,
+		"enabled":    s.vapidKeys.PublicKey != "",
+	})
+}
+
+func (s *Server) handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
+	auth := getAuth(r.Context())
+	var body struct {
+		Endpoint   string `json:"endpoint"`
+		DeviceName string `json:"device_name"`
+		Keys       struct {
+			P256DH string `json:"p256dh"`
+			Auth   string `json:"auth"`
+		} `json:"keys"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "订阅参数格式错误")
+		return
+	}
+	if err := s.store.SavePushSubscription(auth.User.ID, body.Endpoint, body.Keys.P256DH, body.Keys.Auth, body.DeviceName); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePushUnsubscribe(w http.ResponseWriter, r *http.Request) {
+	auth := getAuth(r.Context())
+	var body struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Endpoint) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "缺少 endpoint")
+		return
+	}
+	if err := s.store.DeletePushSubscription(auth.User.ID, body.Endpoint); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) authenticateNodeRequest(r *http.Request) (*protocol.Node, error) {
+	token := extractBearer(r)
+	if token == "" {
+		token = r.Header.Get("X-Node-Token")
+	}
+	return s.store.AuthenticateNode(token)
+}
+
+func (s *Server) handleBotListBindings(w http.ResponseWriter, r *http.Request) {
+	node, err := s.authenticateNodeRequest(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "无效的节点凭据")
+		return
+	}
+	list, err := s.store.ListBindingsForNode(node.ID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":   node.ID,
+		"node_name": node.Name,
+		"bindings":  list,
+	})
+}
+
+func (s *Server) handleBotPostMessage(w http.ResponseWriter, r *http.Request) {
+	node, err := s.authenticateNodeRequest(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "无效的节点凭据")
+		return
+	}
+	var body struct {
+		BindingID     string          `json:"binding_id"`
+		RoomID        string          `json:"room_id"`
+		BotID         string          `json:"bot_id"`
+		SenderName    string          `json:"sender_name"`
+		Kind          string          `json:"kind"`
+		Text          string          `json:"text"`
+		AttachmentIDs []string        `json:"attachment_ids"`
+		Metadata      json.RawMessage `json:"metadata"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求体格式错误")
+		return
+	}
+	if strings.TrimSpace(body.Text) == "" && len(body.AttachmentIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "消息正文和附件不能同时为空")
+		return
+	}
+	msg, ev, err := s.store.PostBotMessage(node.ID, store.PostBotMessageInput{
+		BindingID:     body.BindingID,
+		RoomID:        body.RoomID,
+		BotID:         body.BotID,
+		SenderName:    body.SenderName,
+		Kind:          body.Kind,
+		Text:          body.Text,
+		AttachmentIDs: body.AttachmentIDs,
+		Metadata:      body.Metadata,
+	})
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.broadcastEvent(ev)
+	preview := msg.Text
+	if preview == "" && len(msg.Attachments) > 0 {
+		preview = fmt.Sprintf("[发送了 %d 个附件]", len(msg.Attachments))
+	}
+	s.notifyRoomPush(msg.RoomID, "", push.Payload{
+		Title:   fmt.Sprintf("%s · %s", msg.SenderName, s.store.GetRoomName(msg.RoomID)),
+		Body:    truncateRunes(preview, 110),
+		RoomID:  msg.RoomID,
+		Tag:     "bot-" + msg.RoomID,
+		Urgency: "normal",
+	})
+	writeJSON(w, http.StatusCreated, msg)
 }

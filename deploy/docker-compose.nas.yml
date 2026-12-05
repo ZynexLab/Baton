@@ -1,0 +1,34 @@
+# Fast NAS deployment using prebuilt static Linux binaries (zero Node/Go build on NAS).
+# Place on SSD storage pool (e.g. /vol2/.../docker/baton/) and backup ./data to HDD via scripts/backup-hub-sqlite.sh
+services:
+  baton-hub:
+    image: docker.1ms.run/library/alpine:3.21
+    container_name: baton-hub
+    restart: unless-stopped
+    ports:
+      - "${BATON_PORT:-8870}:8870"
+    volumes:
+      - ./bin/baton-hub-linux-amd64:/usr/local/bin/baton-hub:ro
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      - BATON_LISTEN=0.0.0.0:8870
+      - BATON_DATA_DIR=/data
+      - BATON_INSTANCE_NAME=${BATON_INSTANCE_NAME:-Baton}
+      - BATON_RELAY_URL=${BATON_RELAY_URL:-}
+      - BATON_RELAY_TOKEN=${BATON_RELAY_TOKEN:-}
+    command: ["/usr/local/bin/baton-hub"]
+
+  # Optional 7x24 NAS Runner (host network so Wake-on-LAN UDP broadcasts reach LAN PCs)
+  # Uncomment after pairing runner.yaml into ./runner/runner.yaml
+  # baton-nas-runner:
+  #   image: docker.1ms.run/library/python:3.12-alpine
+  #   container_name: baton-nas-runner
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   volumes:
+  #     - ./bin/baton-runner-linux-amd64:/usr/local/bin/baton-runner:ro
+  #     - ./runner:/config
+  #   environment:
+  #     - TZ=Asia/Shanghai
+  #   command: ["/usr/local/bin/baton-runner", "run", "--config", "/config/runner.yaml"]

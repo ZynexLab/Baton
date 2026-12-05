@@ -25,6 +25,7 @@ type WorkspaceConfig struct {
 
 type Config struct {
 	HubURL        string            `yaml:"hub_url"`
+	HubURLs       []string          `yaml:"hub_urls,omitempty"`
 	NodeID        string            `yaml:"node_id"`
 	NodeToken     string            `yaml:"node_token"`
 	Name          string            `yaml:"name"`
@@ -32,6 +33,24 @@ type Config struct {
 	BotsDir       string            `yaml:"bots_dir,omitempty"`
 	Workspaces    []WorkspaceConfig `yaml:"workspaces"`
 	ToolOverrides map[string]string `yaml:"tool_overrides,omitempty"`
+}
+
+// CandidateHubURLs returns deduplicated Hub URLs in priority order (LAN first, then cloud relay fallback).
+func (c *Config) CandidateHubURLs() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	for _, u := range c.HubURLs {
+		add(u)
+	}
+	add(c.HubURL)
+	return out
 }
 
 func DefaultConfigDir() string {
@@ -78,8 +97,20 @@ func SaveConfig(path string, cfg *Config) error {
 }
 
 func PairWithHub(hubURL, code, name string, workspaces []WorkspaceConfig) (*Config, error) {
-	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
-	if hubURL == "" || code == "" {
+	return PairWithHubs([]string{hubURL}, code, name, workspaces)
+}
+
+func PairWithHubs(hubURLs []string, code, name string, workspaces []WorkspaceConfig) (*Config, error) {
+	var cleaned []string
+	seen := map[string]bool{}
+	for _, raw := range hubURLs {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u != "" && !seen[u] {
+			seen[u] = true
+			cleaned = append(cleaned, u)
+		}
+	}
+	if len(cleaned) == 0 || code == "" {
 		return nil, errors.New("hub_url and pairing code are required")
 	}
 	if name == "" {
@@ -97,32 +128,43 @@ func PairWithHub(hubURL, code, name string, workspaces []WorkspaceConfig) (*Conf
 		"arch": runtime.GOARCH,
 	})
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Post(hubURL+"/v1/nodes/pair", "application/json", bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("connect to hub: %w", err)
-	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusCreated {
-		var errBody map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&errBody)
-		return nil, fmt.Errorf("pairing failed (%d): %v", resp.StatusCode, errBody["message"])
-	}
+	var lastErr error
+	for _, hubURL := range cleaned {
+		resp, err := client.Post(hubURL+"/v1/nodes/pair", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			lastErr = fmt.Errorf("connect to hub %s: %w", hubURL, err)
+			continue
+		}
+		if resp.StatusCode != http.StatusCreated {
+			var errBody map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&errBody)
+			resp.Body.Close()
+			return nil, fmt.Errorf("pairing failed (%d): %v", resp.StatusCode, errBody["message"])
+		}
 
-	var out struct {
-		Node  protocol.Node `json:"node"`
-		Token string        `json:"token"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
-	}
+		var out struct {
+			Node  protocol.Node `json:"node"`
+			Token string        `json:"token"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
 
-	return &Config{
-		HubURL:        hubURL,
-		NodeID:        out.Node.ID,
-		NodeToken:     out.Token,
-		Name:          out.Node.Name,
-		Workspaces:    workspaces,
-		ToolOverrides: map[string]string{},
-	}, nil
+		return &Config{
+			HubURL:        cleaned[0],
+			HubURLs:       cleaned,
+			NodeID:        out.Node.ID,
+			NodeToken:     out.Token,
+			Name:          out.Node.Name,
+			Workspaces:    workspaces,
+			ToolOverrides: map[string]string{},
+		}, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("pairing failed: no reachable hub")
 }

@@ -27,6 +27,8 @@
 | Sync | `GET /v1/sync?since={seq}` |
 | Nodes & Bindings | `POST /v1/nodes/pairing-codes`, `POST /v1/nodes/pair`, `GET /v1/nodes`, `PATCH /v1/nodes/{id}`, `DELETE /v1/nodes/{id}`, `POST /v1/nodes/{id}/codex-plans`, `POST /v1/rooms/{id}/bindings`, `DELETE /v1/rooms/{id}/bindings/{bindingId}` |
 | Tasks & Permissions | `POST /v1/rooms/{id}/tasks`, `GET /v1/rooms/{id}/tasks`, `GET /v1/tasks/{id}`, `POST /v1/attempts/{id}/cancel`, `POST /v1/attempts/{id}/retry`, `POST /v1/permissions/{id}/decide` |
+| Proactive Bot Messaging | `GET /v1/bot/bindings`, `POST /v1/bot/messages` (authenticated via Runner `NodeToken`; enables agents & scripts to proactively post messages and file attachments) |
+| Native Web Push (VAPID) | `GET /v1/push/vapid-public-key`, `POST /v1/push/subscribe`, `DELETE /v1/push/subscribe` (pure RFC 8291 `aes128gcm` + RFC 8292 VAPID, zero third-party IM relays) |
 
 ## WebSocket Envelopes
 

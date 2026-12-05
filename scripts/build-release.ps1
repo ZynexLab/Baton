@@ -18,8 +18,10 @@ $targets = @(
     @{ OS="darwin";  ARCH="arm64"; Bin="baton-hub";    Ext="" },
     @{ OS="darwin";  ARCH="arm64"; Bin="baton-runner"; Ext="" },
     @{ OS="linux";   ARCH="amd64"; Bin="baton-hub";    Ext="" },
+    @{ OS="linux";   ARCH="amd64"; Bin="baton-runner"; Ext="" },
     @{ OS="linux";   ARCH="amd64"; Bin="baton-relay";  Ext="" },
-    @{ OS="linux";   ARCH="arm64"; Bin="baton-hub";    Ext="" }
+    @{ OS="linux";   ARCH="arm64"; Bin="baton-hub";    Ext="" },
+    @{ OS="linux";   ARCH="arm64"; Bin="baton-runner"; Ext="" }
 )
 
 foreach ($t in $targets) {

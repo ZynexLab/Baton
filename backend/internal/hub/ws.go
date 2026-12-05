@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ZynexLab/Baton/backend/internal/protocol"
+	"github.com/ZynexLab/Baton/backend/internal/push"
 	"github.com/gorilla/websocket"
 )
 
@@ -308,8 +309,17 @@ func (s *Server) handleRunnerMessage(nodeID string, env protocol.RunnerEnvelope)
 	case "attempt.permission_request":
 		var req protocol.RunnerPermissionRequest
 		if json.Unmarshal(env.Payload, &req) == nil {
-			if _, events, err := s.store.CreatePermissionRequest(nodeID, req); err == nil {
+			if perm, events, err := s.store.CreatePermissionRequest(nodeID, req); err == nil {
 				s.broadcastEvents(events)
+				if perm != nil {
+					s.notifyRoomPush(perm.RoomID, "", push.Payload{
+						Title:   "需要工具授权 · " + s.store.GetRoomName(perm.RoomID),
+						Body:    truncateRunes(perm.Title+" "+perm.ToolName, 110),
+						RoomID:  perm.RoomID,
+						Tag:     "perm-" + perm.ID,
+						Urgency: "high",
+					})
+				}
 			}
 		}
 
@@ -336,6 +346,29 @@ func (s *Server) handleRunnerMessage(nodeID string, env protocol.RunnerEnvelope)
 			return
 		}
 		s.broadcastEvents(events)
+		for _, ev := range events {
+			if ev != nil && ev.Type == "message.created" && ev.RoomID != "" {
+				if msg, ok := ev.Payload.(*protocol.Message); ok && msg != nil {
+					titlePrefix := msg.SenderName
+					urgency := "normal"
+					if res.State == protocol.AttemptFailed || res.State == protocol.AttemptInterrupted {
+						titlePrefix = "执行异常 · " + msg.SenderName
+						urgency = "high"
+					}
+					bodyText := msg.Text
+					if bodyText == "" {
+						bodyText = res.Error
+					}
+					s.notifyRoomPush(ev.RoomID, "", push.Payload{
+						Title:   titlePrefix + " · " + s.store.GetRoomName(ev.RoomID),
+						Body:    truncateRunes(bodyText, 110),
+						RoomID:  ev.RoomID,
+						Tag:     "attempt-" + res.AttemptID,
+						Urgency: urgency,
+					})
+				}
+			}
+		}
 		if nextDispatch != nil && nextNodeID != "" {
 			s.dispatchToNode(nextNodeID, nextDispatch)
 		}

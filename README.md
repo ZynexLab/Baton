@@ -7,10 +7,10 @@
 
 仓库地址：https://github.com/ZynexLab/Baton
 
-- **Apple 风格统一客户端**：一套 React + TypeScript 前端，既可通过浏览器直接访问（内置在 Hub 单二进制中），也可通过 **Tauri v2（Rust）** 打包成轻量级 macOS `.app` 与 Windows 桌面端。
-- **跨设备任务与多 Agent 接力**：在 Mac 群聊中选中一条 Codex 实施方案，一键交给书房 Windows 上的 DSH 执行，收集代码改动 Diff 回传群聊，并自动触发 Antigravity 审核；支持群内实时工具授权与「接着说」续接原生会话。
-- **内置极简云端中转（`baton-relay`）**：Hub 跑在家里的 Mac Docker / NAS 上，数据完全留在本地；外出时通过云服务器的 `baton-relay` + Caddy 自动 HTTPS 反向隧道无感接入，无需家里公网 IP 或端口映射。
-- **语言无关的 `bot.yaml` 插件体系**：除内置的「项目助手（连通回执 / `/回图`）」「长桥行情」和三大 Agent 适配器外，任意 Python / Node / Shell 脚本（如生图服务）只需写一份极短的 `bot.yaml` 即可接入群聊。
+- **Apple 风格原生 Agent IM**：一套 React + TypeScript 前端，支持 **1v1 Agent 直聊（无需 `@`）**、项目群多 Agent 接力、**任务子线程抽屉**、流式进度折叠、**50 MiB 通用文件附件**与离线待发队列；既可通过浏览器 / **PWA（支持锁屏原生 Web Push）**访问，也可通过 **Tauri v2（Rust）** 打包成带系统托盘、原生系统通知、开机自启与本机 Runner 托管的 macOS / Windows 桌面客户端。
+- **跨设备双向任务与主动汇报**：支持 Codex → DSH → Antigravity 实时授权与 Diff 接力；同时支持 **Agent / 脚本主动发消息（`POST /v1/bot/messages` + `baton-runner notify`）**，让定时任务、构建脚本和 NAS 助手主动在 Baton 里敲你。
+- **多地址自动漫游 & 云端反向隧道（`baton-relay`）**：Hub 可 7×24 常驻在家里 **NAS / Linux** 上（[deploy/docker-compose.nas.yml](deploy/docker-compose.nas.yml)），客户端与 `baton-runner` 均支持**局域网直连 + 云端 Relay 自动故障切换**，外出无感漫游且数据 100% 留本地。
+- **语言无关的 `bot.yaml` 插件体系**：内置「项目助手」「长桥行情」和三大 Agent 适配器，另附 [examples/bots/nas-wol/](examples/bots/nas-wol/) 局域网 Wake-on-LAN 远程唤醒插件，任意脚本只需极短 `bot.yaml` 即可接入并支持图片与通用文件回传。
 
 ---
 
@@ -27,17 +27,19 @@
 
 ## 快速部署与验收
 
-### 1. 在 Mac Docker（或 NAS / Linux）启动 Hub
+### 1. 在 NAS / Mac Docker 启动 Hub
 
-```bash
-docker compose -f deploy/docker-compose.yml up -d --build
-```
+- **NAS 极速模式（使用预编译静态二进制，无需在 NAS 现场编译）**：参见 [deploy/docker-compose.nas.yml](deploy/docker-compose.nas.yml) 与在线热备脚本 [scripts/backup-hub-sqlite.sh](scripts/backup-hub-sqlite.sh)。
+- **源码构建模式**：
+  ```bash
+  docker compose -f deploy/docker-compose.yml up -d --build
+  ```
 
-打开浏览器访问 `http://<你的Mac局域网IP>:8870`，按向导创建第一个管理员账号。
+打开浏览器访问 `http://<你的NAS或Mac局域网IP>:8870`，按向导创建第一个管理员账号。
 
 > 开发调试也可直接运行本机二进制：`.\backend\bin\baton-hub.exe`（默认监听 `:8870`）。
 
-### 2. 在 Windows（或 Mac）配对并启动 Runner
+### 2. 在 Windows / Mac / NAS 配对并启动 Runner（支持双地址漫游 & 主动汇报）
 
 先在 Baton 界面的 **「设备」→「生成设备配对码」** 获取一次性配对码，然后在目标执行机运行：
 
@@ -45,15 +47,20 @@ docker compose -f deploy/docker-compose.yml up -d --build
 # 1. 检查本机已发现的 CLI（Codex / DSH / Antigravity / Longbridge）
 .\backend\bin\baton-runner.exe doctor
 
-# 2. 使用配对码完成配对，并开放一个本地项目目录
+# 2. 使用配对码完成配对（支持多个 --hub：在家直连 NAS，外出自动切云端 Relay）
 .\backend\bin\baton-runner.exe pair `
-  --hub "http://<Mac局域网IP>:8870" `
+  --hub "http://<NAS局域网IP>:8870" `
+  --hub "https://<你的云端域名>" `
   --code "PAIR-XXXXXXXX" `
   --name "书房 Windows" `
   --workspace "im=个人IM:E:\Coding\IM"
 
-# 3. 启动 Runner（主动出站连接 Hub，支持休眠重连与离线补传）
+# 3. 启动 Runner（支持 WS 心跳自愈、休眠重连与离线补传；也可在 Tauri 桌面端一键托管启停）
 .\backend\bin\baton-runner.exe run
+
+# 4. 任意脚本 / CI 主动向 Baton 会话发消息与文件附件
+.\backend\bin\baton-runner.exe notify --list
+.\backend\bin\baton-runner.exe notify --room room_xxx --file .\build.log "构建已完成，请查收日志"
 ```
 
 ### 3. 10 秒跨设备连通性验收（「青松」回执 + `/回图`）
